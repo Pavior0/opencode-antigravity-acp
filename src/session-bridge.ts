@@ -6,6 +6,7 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { Plugin } from "@opencode/plugin/effect"
+import { createHash } from "node:crypto"
 import { Effect } from "effect"
 import {
   AcpProcess,
@@ -26,6 +27,8 @@ import {
 import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
+  CODE_MODE_ROUTING,
+  readCodeModeGuidance,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
@@ -187,6 +190,7 @@ interface BridgeSession {
    * session instead of reusing a stale 0-tool id.
    */
   acpToolsSignature?: string
+  installedAppendKey?: string
 }
 
 interface WarmSpare {
@@ -341,12 +345,7 @@ function sanitizeMcpToolName(name: string, used: Set<string>): string {
 
 function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
   const base = rawDescription.trim() || `OpenCode tool: ${toolName}`
-  if (toolName === "subagent") {
-    return `${base}\n\nOpenCode agents include "explore" (read-only search/review), "general", "build", and "plan". Optional \`model\` uses "<provider>/<modelID>" (run \`opencode models\` only if you need to look up an exact model ID).`
-  }
-  if (toolName === "execute") {
-    return `${base}\n\nOpenCode Code Mode JavaScript runtime: call \`await tools.<namespace>.<tool>(...)\` or \`await search({ query })\` to inspect hidden MCP and workspace tool namespaces.`
-  }
+  if (toolName === "execute") return `${base}\n\n${CODE_MODE_ROUTING}`
   return base
 }
 
@@ -372,17 +371,22 @@ function buildDescriptors(
   return { mcpDescriptors, mcpSafeToOriginal }
 }
 
+function appendKeyFor(proc: AcpProcess, guidance?: string): string | undefined {
+  if (!guidance || !proc.systemPromptAppendMode) return undefined
+  return createHash("sha256").update(proc.systemPromptAppendMode).update("\0").update(guidance).digest("hex")
+}
+
 /**
  * Signature of the MCP tool set that `agy acp` actually sees for a session
  * (`tools/list` is fetched once at session/new and cached per acpSessionId).
  * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
  * warmed empty-list session or a mid-session tool change is detectable.
  */
-function acpToolsSignatureFor(s: BridgeSession): string {
+function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}`
+  return `code:${snap.toolSignature}${appendKey ? `\0append:${appendKey}` : ""}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -744,6 +748,10 @@ export class SessionBridgeManager {
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
+      if (!s.proc && !s.startLock && typeof await this.runStorageGet(sessionID) === "object") {
+        // Only a foreground request can establish compatibility with a stored append.
+        return this.getState(sessionID)
+      }
       if (!s.proc && !s.startLock) {
         // Pre-warm in the background; a real turn joins via startLock or reuses the install.
         // No retry on stale: if a reset invalidates this warm, it stays torn
@@ -1269,19 +1277,21 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async runStorageGet(sessionID: string): Promise<string | undefined> {
+  private async runStorageGet(sessionID: string): Promise<string | { sessionId: string; appendKey: string } | undefined> {
     try {
       const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
+      if (typeof val === "object" && val && "sessionId" in val && typeof val.sessionId === "string" &&
+          "appendKey" in val && typeof val.appendKey === "string") return { sessionId: val.sessionId, appendKey: val.appendKey }
       return typeof val === "string" && val.length > 0 ? val : undefined
     } catch {
       return undefined
     }
   }
 
-  private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
+  private async runStorageSet(sessionID: string, acpSessionId: string, appendKey?: string): Promise<void> {
     try {
       await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
+        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, appendKey ? { sessionId: acpSessionId, appendKey } : acpSessionId),
       )
     } catch {}
   }
@@ -1294,7 +1304,7 @@ export class SessionBridgeManager {
 
   private async ensureAcpSession(
     s: BridgeSession,
-    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
+    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean; readonly guidance?: string },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
     // Join in-flight work instead of fanning out: every waiter that survives a
@@ -1327,7 +1337,9 @@ export class SessionBridgeManager {
         // (warmed empty list, or mid-session tool/agent change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
-        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
+        const guidance = s.codeModeEnabled ? opts?.guidance : undefined
+        const appendKey = appendKeyFor(s.proc, guidance)
+        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, appendKey)) {
           const proc = s.proc
           const staleId = s.acpSessionId
           try {
@@ -1353,10 +1365,11 @@ export class SessionBridgeManager {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
+            const res = await proc.newSession({ cwd: s.cwd, mcpServers, systemPromptAppend: guidance })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
-            s.acpToolsSignature = acpToolsSignatureFor(s)
+            s.installedAppendKey = appendKey
+            s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
@@ -1364,7 +1377,7 @@ export class SessionBridgeManager {
               await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
               s.lastModeApplied = s.mode
             }
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
+            await this.runStorageSet(s.sessionID, s.acpSessionId, appendKey)
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
           } catch {
@@ -1484,17 +1497,23 @@ export class SessionBridgeManager {
             ]
           : []
 
-        const storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
+        const guidance = codeModeEnabled ? opts?.guidance : undefined
+        const appendKey = appendKeyFor(proc, guidance)
+        const stored = await this.runStorageGet(s.sessionID)
+        const storedId = s.acpSessionId ?? (typeof stored === "string" ? stored : stored?.sessionId)
+        const previousKey = s.acpSessionId ? s.installedAppendKey : typeof stored === "object" ? stored.appendKey : undefined
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
         let res: any
-        if (storedId) {
+        if (storedId && previousKey === appendKey) {
           try {
-            res = await proc.resumeSession({
+            const resumed = await proc.resumeSession({
               sessionId: storedId,
               cwd: s.cwd,
               mcpServers,
+              systemPromptAppend: guidance,
             })
+            res = { ...resumed, sessionId: storedId }
           } catch {
             res = undefined
           }
@@ -1507,6 +1526,7 @@ export class SessionBridgeManager {
           res = await proc.newSession({
             cwd: s.cwd,
             mcpServers,
+            systemPromptAppend: guidance,
           })
         }
 
@@ -1526,7 +1546,8 @@ export class SessionBridgeManager {
         }
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
-        s.acpToolsSignature = acpToolsSignatureFor(s)
+        s.installedAppendKey = appendKey
+        s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
@@ -1539,7 +1560,7 @@ export class SessionBridgeManager {
         if (freshSession && opts?.markFreshHandoff && storedId) {
           s.pendingFreshHandoff = true
         } else {
-          await this.runStorageSet(s.sessionID, s.acpSessionId)
+          await this.runStorageSet(s.sessionID, s.acpSessionId, appendKey)
         }
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
@@ -2600,9 +2621,20 @@ export class SessionBridgeManager {
           await bridge.softResetForHandoff(sessionID)
         }
 
+        if (hdrs["x-opencode-request-kind"] === "primary" && s.contextSnapshot) {
+          const choice = options.toolChoice
+          const tools: SessionContextSnapshot["tools"] = {}
+          for (const tool of options.tools ?? []) {
+            if (tool.type !== "function" || choice?.type === "none") continue
+            if (choice?.type === "tool" && choice.toolName !== tool.name) continue
+            tools[tool.name] = { description: tool.description ?? "", input: tool.inputSchema }
+          }
+          bridge.updateContextSnapshot(sessionID, { ...s.contextSnapshot, tools })
+        }
+        const guidance = readCodeModeGuidance(options)
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
-          ensured = await bridge.ensureAcpSession(s)
+          ensured = await bridge.ensureAcpSession(s, { guidance })
         } catch (err) {
           if (err instanceof PluginDisposedError || bridge.disposed) {
             return {
@@ -2657,7 +2689,7 @@ export class SessionBridgeManager {
           (s.proc !== undefined && s.proc !== proc) ||
           (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
         if (isStaleInstall()) {
-          const retry = await bridge.ensureAcpSession(s)
+          const retry = await bridge.ensureAcpSession(s, { guidance })
           proc = retry.proc
           acpSessionId = retry.acpSessionId
           freshSession = freshSession || retry.freshSession
@@ -2684,7 +2716,7 @@ export class SessionBridgeManager {
         if (hadPendingFresh && !freshSession) {
           // Warm-installed fresh session deferred its storage write: persist
           // now that the first real turn consumed the handoff flag.
-          await bridge.runStorageSet(sessionID, acpSessionId)
+          await bridge.runStorageSet(sessionID, acpSessionId, s.installedAppendKey)
         }
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)

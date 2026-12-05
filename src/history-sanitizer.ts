@@ -1,10 +1,67 @@
 import type {
+  LanguageModelV3CallOptions,
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
+import type { SessionContext } from "@opencode/plugin/effect/session"
+import { Option, Schema } from "effect"
 import type { AcpContentBlock } from "./acp-client.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
+
+export const CODE_MODE_GUIDANCE_OPTION = "antigravityCodeModeGuidance"
+const CODE_MODE_INSTRUCTIONS = "core/codemode"
+export const CODE_MODE_AGENTS_INSTRUCTIONS = "core/codemode-agents"
+export const CODE_MODE_ROUTING =
+  "For workspace tools, call the `oc` MCP server's `execute` tool. Inside `execute`, call `await search({ query: \"what you need\" })`, then call the tool using the exact path and signature returned by search."
+
+const decodeInstructionMetadata = Schema.decodeUnknownOption(
+  Schema.Struct({
+    experimental: Schema.Struct({
+      instructions: Schema.Array(Schema.Struct({ key: Schema.String, text: Schema.String })),
+    }),
+  }),
+)
+
+function hasVisibleInstruction(visible: string, source: string): boolean {
+  return source.trim().length > 0 && `\n\n${visible.trim()}\n\n`.includes(`\n\n${source.trim()}\n\n`)
+}
+
+export function extractCodeModeAgentsGuidance({ system, tools }: Pick<SessionContext, "system" | "tools">): string | undefined {
+  const instructions = new Map<string, string>()
+  for (const part of system) {
+    const metadata = decodeInstructionMetadata(part.metadata)
+    if (Option.isNone(metadata)) continue
+    for (const { key, text } of metadata.value.experimental.instructions) {
+      if (key !== CODE_MODE_INSTRUCTIONS && key !== CODE_MODE_AGENTS_INSTRUCTIONS) continue
+      if (!hasVisibleInstruction(part.text, text) || instructions.has(key)) return undefined
+      instructions.set(key, text.trim())
+    }
+  }
+  const guidance = instructions.get(CODE_MODE_AGENTS_INSTRUCTIONS)
+  if (!instructions.has(CODE_MODE_INSTRUCTIONS) || !guidance) return
+  const heading = guidance.split(/\r?\n/, 1)[0]
+  // Hosts before the worker handles used the same guide even when the session denied subagents.
+  if (heading === "## agent() and llm() in Code Mode" && !Object.hasOwn(tools, "subagent")) return
+  if (
+    heading !== "## agent() and llm() in Code Mode" &&
+    heading !== "## agent(), agents.start() and llm() in Code Mode" &&
+    heading !== "## agent(), agent.start() and llm() in Code Mode" &&
+    heading !== "## llm() in Code Mode"
+  ) return
+
+  const safe = guidance.replaceAll("`tools.opencode.models`", "the OpenCode model catalog")
+  if (!UNSAFE_INTERNAL_SIGNATURE.test(safe)) return safe
+}
+
+export function readCodeModeGuidance(options: LanguageModelV3CallOptions): string | undefined {
+  if (options.headers?.["x-opencode-request-kind"] !== "primary") return
+  if (options.toolChoice?.type === "none") return
+  if (options.toolChoice?.type === "tool" && options.toolChoice.toolName !== "execute") return
+  if (!options.tools?.some((tool) => tool.type === "function" && tool.name === "execute")) return
+  const guidance = options.providerOptions?.[ACP_PROVIDER_ID]?.[CODE_MODE_GUIDANCE_OPTION]
+  if (typeof guidance === "string" && guidance.trim() && !UNSAFE_INTERNAL_SIGNATURE.test(guidance)) return guidance
+}
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 

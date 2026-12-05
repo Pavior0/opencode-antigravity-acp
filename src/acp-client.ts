@@ -397,6 +397,18 @@ interface PendingRpc {
   readonly onAbort?: () => void
 }
 
+interface AcpSessionSetup {
+  readonly cwd: string
+  readonly mcpServers?: readonly AcpMcpServerHttp[]
+  readonly systemPromptAppend?: string
+}
+
+type SystemPromptAppendMode = "standard" | "antigravity"
+
+function isCapabilityObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
 
 const MAX_STDERR_LINES = 200
@@ -478,6 +490,7 @@ export class AcpProcess {
   private stderrDecoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
   private closed = false
+  private appendMode?: SystemPromptAppendMode
   private exitNotified = false
   private binary: string
 
@@ -835,8 +848,12 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
-  initialize(): Promise<any> {
-    return this.request(
+  get systemPromptAppendMode(): SystemPromptAppendMode | undefined {
+    return this.appendMode
+  }
+
+  async initialize(): Promise<any> {
+    const result = await this.request<any>(
       "initialize",
       {
         protocolVersion: 1,
@@ -847,30 +864,34 @@ export class AcpProcess {
       },
       15_000,
     )
+    const caps = result?.agentCapabilities
+    if (isCapabilityObject(caps?.sessionCapabilities?.systemPrompt)) this.appendMode = "standard"
+    else if (caps?._meta?.antigravity?.systemPrompt?.append === true) this.appendMode = "antigravity"
+    else this.appendMode = undefined
+    return result
   }
 
-  newSession(params: {
-    readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
-  }): Promise<any> {
-    const payload: any = {
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ? [...params.mcpServers] : [],
+  private sessionSetupPayload({ cwd, mcpServers = [], systemPromptAppend }: AcpSessionSetup) {
+    const payload = { cwd, mcpServers }
+    if (!systemPromptAppend) return payload
+    if (this.appendMode === "standard") {
+      return {
+        ...payload,
+        systemPrompt: { mode: "append", content: [{ type: "text", text: systemPromptAppend }] },
+      }
     }
-    return this.request("session/new", payload, 30_000)
+    if (this.appendMode === "antigravity") {
+      return { ...payload, _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } }
+    }
+    return payload
   }
 
-  resumeSession(params: {
-    readonly sessionId: string
-    readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
-  }): Promise<any> {
-    const payload: any = {
-      sessionId: params.sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ? [...params.mcpServers] : [],
-    }
-    return this.request("session/resume", payload, 20_000)
+  newSession(params: AcpSessionSetup): Promise<any> {
+    return this.request("session/new", this.sessionSetupPayload(params), 30_000)
+  }
+
+  resumeSession(params: AcpSessionSetup & { readonly sessionId: string }): Promise<any> {
+    return this.request("session/resume", { ...this.sessionSetupPayload(params), sessionId: params.sessionId }, 20_000)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
