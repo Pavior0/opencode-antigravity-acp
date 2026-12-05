@@ -3,6 +3,10 @@ import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
+  CODE_MODE_AGENTS_INSTRUCTIONS,
+  CODE_MODE_GUIDANCE_OPTION,
+  CODE_MODE_ROUTING,
+  extractCodeModeAgentsGuidance,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -109,13 +113,8 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
-      // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
-      // catalog for the Code Mode MCP relay (default), then always clear outer
-      // system instructions. `input.tools` is preserved in Code Mode so
-      // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
-      // opt-out (schemas are never injected either way).
       yield* ctx.session.hook("context", (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           if (input.model.providerID === ACP_PROVIDER_ID) {
             sanitizeForAcpModel(input.messages as any[])
             bridge.updateContextSnapshot(input.sessionID, {
@@ -123,13 +122,32 @@ export default Plugin.define({
               agent: input.agent,
               tools: input.tools,
             })
+            const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
+            if (codeModeEnabled && Object.hasOwn(input.tools, "execute")) {
+              const baseline = extractCodeModeAgentsGuidance(input)
+              input.options[CODE_MODE_GUIDANCE_OPTION] = CODE_MODE_ROUTING
+              if (baseline) {
+                // The hook's model messages can lose the metadata on instruction notices.
+                // Consult the stored notices only when there could be a newer instruction.
+                const hasSystemMessage = input.messages.some((message) => message.role === "system")
+                const current = hasSystemMessage
+                  ? yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+                      Effect.map((messages) =>
+                        !messages.some((message) => {
+                          if (message.type !== "system" || message.metadata?.notice !== "instructions") return false
+                          const sources = message.metadata.instructionSources
+                          return !Array.isArray(sources) || sources.includes(CODE_MODE_AGENTS_INSTRUCTIONS)
+                        }),
+                      ),
+                      Effect.orElseSucceed(() => false),
+                    )
+                  : true
+                if (current) input.options[CODE_MODE_GUIDANCE_OPTION] = `${CODE_MODE_ROUTING}\n\n${baseline}`
+              }
+            }
             input.system = []
-            // Only clear OpenCode's request tool allowlist in Pure ACP mode;
-            // when + Code Mode is enabled, OpenCode needs `input.tools` intact
-            // so `mcp_oc_*` tool-call round-trips (e.g. `execute`) are permitted
-            // (our `doStream` ignores `options.tools` and never injects schemas).
             // Pure ACP still keeps `question` so agy's ask_question can be answered.
-            if (!bridge.getState(input.sessionID).codeModeEnabled) {
+            if (!codeModeEnabled) {
               const question = input.tools.question
               input.tools = question ? { question } : {}
             }
