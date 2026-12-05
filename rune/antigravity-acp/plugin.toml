@@ -1,0 +1,5 @@
+id = "antigravity-acp"
+name = "Antigravity ACP"
+version = "0.1.0"
+contract = "1.15"
+description = "Control Code Mode and ACP approval mode for this session."

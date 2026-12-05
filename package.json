@@ -30,6 +30,7 @@
   "files": [
     "src",
     "dist",
+    "rune",
     "README.md",
     "LICENSE"
   ],

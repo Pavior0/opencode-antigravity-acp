@@ -899,15 +899,18 @@ export class SessionBridgeManager {
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
-    s.mode = mode
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
         await s.proc.setMode(s.acpSessionId, mode)
         s.lastModeApplied = mode
+        s.lastError = null
       } catch (err) {
         s.lastError = err instanceof Error ? err.message : String(err)
+        this.notifyChanged(sessionID)
+        throw err
       }
     }
+    s.mode = mode
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
   }
