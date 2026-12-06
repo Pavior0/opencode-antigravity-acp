@@ -6,7 +6,10 @@ import {
   CODE_MODE_AGENTS_INSTRUCTIONS,
   CODE_MODE_GUIDANCE_OPTION,
   CODE_MODE_ROUTING,
-  extractCodeModeAgentsGuidance,
+  CODE_MODE_INSTRUCTIONS,
+  extractCodeModeInstructions,
+  safeAgentsGuidance,
+  stripInternalOpencodeNamespace,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -124,26 +127,26 @@ export default Plugin.define({
             })
             const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
             if (codeModeEnabled && Object.hasOwn(input.tools, "execute")) {
-              const baseline = extractCodeModeAgentsGuidance(input)
-              input.options[CODE_MODE_GUIDANCE_OPTION] = CODE_MODE_ROUTING
-              if (baseline) {
-                // The hook's model messages can lose the metadata on instruction notices.
-                // Consult the stored notices only when there could be a newer instruction.
-                const hasSystemMessage = input.messages.some((message) => message.role === "system")
-                const current = hasSystemMessage
-                  ? yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
-                      Effect.map((messages) =>
-                        !messages.some((message) => {
-                          if (message.type !== "system" || message.metadata?.notice !== "instructions") return false
-                          const sources = message.metadata.instructionSources
-                          return !Array.isArray(sources) || sources.includes(CODE_MODE_AGENTS_INSTRUCTIONS)
-                        }),
-                      ),
-                      Effect.orElseSucceed(() => false),
-                    )
-                  : true
-                if (current) input.options[CODE_MODE_GUIDANCE_OPTION] = `${CODE_MODE_ROUTING}\n\n${baseline}`
+              const sources = extractCodeModeInstructions(input.system)
+              if (sources?.has(CODE_MODE_INSTRUCTIONS) && input.messages.some((message) => message.role === "system")) {
+                // Source text is the epoch baseline. A later notice can invalidate either part independently.
+                const changed = yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+                  Effect.map((messages) => messages.flatMap((message) => {
+                    if (message.type !== "system" || message.metadata?.notice !== "instructions") return []
+                    const keys = message.metadata.instructionSources
+                    return Array.isArray(keys) ? keys : [CODE_MODE_INSTRUCTIONS, CODE_MODE_AGENTS_INSTRUCTIONS]
+                  })),
+                  Effect.orElseSucceed(() => [CODE_MODE_INSTRUCTIONS, CODE_MODE_AGENTS_INSTRUCTIONS]),
+                )
+                for (const key of changed) sources.delete(key)
               }
+              const catalog = sources?.get(CODE_MODE_INSTRUCTIONS)
+              const agents = sources?.get(CODE_MODE_AGENTS_INSTRUCTIONS)
+              input.options[CODE_MODE_GUIDANCE_OPTION] = [
+                CODE_MODE_ROUTING,
+                catalog && stripInternalOpencodeNamespace(catalog),
+                agents && safeAgentsGuidance(agents, input.tools),
+              ].filter(Boolean).join("\n\n")
             }
             input.system = []
             // Pure ACP still keeps `question` so agy's ask_question can be answered.

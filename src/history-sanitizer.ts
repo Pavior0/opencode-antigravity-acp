@@ -10,10 +10,12 @@ import type { AcpContentBlock } from "./acp-client.js"
 export const ACP_PROVIDER_ID = "antigravity-acp"
 
 export const CODE_MODE_GUIDANCE_OPTION = "antigravityCodeModeGuidance"
-const CODE_MODE_INSTRUCTIONS = "core/codemode"
+export const CODE_MODE_INSTRUCTIONS = "core/codemode"
 export const CODE_MODE_AGENTS_INSTRUCTIONS = "core/codemode-agents"
 export const CODE_MODE_ROUTING =
-  "For workspace tools, call the `oc` MCP server's `execute` tool. Inside `execute`, call `await search({ query: \"what you need\" })`, then call the tool using the exact path and signature returned by search."
+  "For workspace tasks, prefer OpenCode tools via the `oc` MCP server's `execute`, including for reading, searching, editing files and running shell commands. " +
+  "Inside `execute`, call tools whose signatures are listed directly. For an unlisted tool, use `search({ query })`, then call the exact path returned. " +
+  "Use native Antigravity tools when OpenCode has no equivalent; do not switch tools to bypass a permission denial."
 
 const decodeInstructionMetadata = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -27,7 +29,7 @@ function hasVisibleInstruction(visible: string, source: string): boolean {
   return source.trim().length > 0 && `\n\n${visible.trim()}\n\n`.includes(`\n\n${source.trim()}\n\n`)
 }
 
-export function extractCodeModeAgentsGuidance({ system, tools }: Pick<SessionContext, "system" | "tools">): string | undefined {
+export function extractCodeModeInstructions(system: SessionContext["system"]) {
   const instructions = new Map<string, string>()
   for (const part of system) {
     const metadata = decodeInstructionMetadata(part.metadata)
@@ -38,8 +40,10 @@ export function extractCodeModeAgentsGuidance({ system, tools }: Pick<SessionCon
       instructions.set(key, text.trim())
     }
   }
-  const guidance = instructions.get(CODE_MODE_AGENTS_INSTRUCTIONS)
-  if (!instructions.has(CODE_MODE_INSTRUCTIONS) || !guidance) return
+  return instructions
+}
+
+export function safeAgentsGuidance(guidance: string, tools: SessionContext["tools"]): string | undefined {
   const heading = guidance.split(/\r?\n/, 1)[0]
   // Hosts before the worker handles used the same guide even when the session denied subagents.
   if (heading === "## agent() and llm() in Code Mode" && !Object.hasOwn(tools, "subagent")) return
