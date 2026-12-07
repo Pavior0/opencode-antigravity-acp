@@ -16,7 +16,7 @@ export const CODE_MODE_UPDATES_OPTION = "antigravityCodeModeUpdates"
 export const CODE_MODE_INSTRUCTIONS = "core/codemode"
 export const CODE_MODE_AGENTS_INSTRUCTIONS = "core/codemode-agents"
 export const CODE_MODE_ROUTING =
-  "Use OpenCode (the `oc` MCP server) as your first choice for tool calls. " +
+  "Prefer OpenCode (the `oc` MCP server), including for background commands and dev servers. " +
   "Follow the current OpenCode tool descriptions and Code Mode catalog for how to discover and call tools. " +
   "Use a native Antigravity tool only when OpenCode offers no suitable capability. A permission denial is not a reason to switch tools."
 
@@ -407,6 +407,14 @@ function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
   }
   if (chunks.length === 0) return ""
   return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
+}
+
+export function compactionPrompt(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
+  return prompt.flatMap(message => {
+    if (message.role === "system") return []
+    const text = stripInternalOpencodeNamespace(formatMessageForCatchUp(message))
+    return text ? [{ type: "text", text }] : []
+  })
 }
 
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {

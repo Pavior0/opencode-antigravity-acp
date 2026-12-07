@@ -6,6 +6,7 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { SessionContext } from "@opencode/plugin/effect/session"
+import type { AcpMode, AcpSessionState } from "./rpc.js"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
 import { Effect, Schema } from "effect"
@@ -34,6 +35,7 @@ import {
   readCatalogUpdates,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  compactionPrompt,
   extractToolResultsFromPrompt,
   mcpFileContent,
   hasUnseenNonAcpAssistantHistory,
@@ -49,7 +51,7 @@ import {
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+export type { AcpMode } from "./rpc.js"
 
 class PluginDisposedError extends Error {
   constructor() {
@@ -96,20 +98,7 @@ export interface SessionContextSnapshot {
   readonly mcpDescriptors: McpToolDescriptor[]
 }
 
-export interface SessionPublicState {
-  readonly recovery: string | null
-  readonly sessionID: string
-  readonly mode: AcpMode
-  readonly codeModeEnabled: boolean
-  readonly starting: boolean
-  readonly acpSessionId: string | null
-  readonly connected: boolean
-  readonly busy: boolean
-  readonly modelCount: number
-  readonly relayedToolCount: number
-  readonly lastError: string | null
-  readonly cooldownUntil: number | null
-}
+export type SessionPublicState = AcpSessionState
 
 interface PendingMcpCall {
   readonly toolCallId: string
@@ -139,6 +128,7 @@ interface ActiveTurn {
   openTextId?: string
   openReasoningId?: string
   partSeq: number
+  daemonCalls?: Set<string>
   readonly activeNativeTools: Map<string, string>
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
@@ -148,11 +138,13 @@ interface ActiveTurn {
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   abortedOnApiError?: boolean
+  contextTokens?: number
   promptResult?: AcpPromptResult
   promptError?: Error
 }
 
 interface BridgeSession {
+  backgroundCommands?: { sessionId: string; calls: Set<string> }
   recovery?: string
   readonly sessionID: string
   cwd: string
@@ -328,6 +320,17 @@ function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
   }
 }
 
+// Rune uses the standard finish usage to size the context. ACP prompt usage sums
+// every model request in the turn; keep those counters in native metadata instead.
+function turnUsage(turn: ActiveTurn) {
+  const usage = buildUsage({ inputTokens: turn.contextTokens })
+  const billing = turn.promptResult?.usage
+  return {
+    usage,
+    billing: billing ? { billedUsage: { ...billing } } : {},
+  }
+}
+
 function sanitizeMcpToolName(name: string, used: Set<string>): string {
   let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
   if (!base) base = "tool"
@@ -396,6 +399,11 @@ function guidanceDelta(previous: string | undefined, current: string, guidance: 
   })
 }
 
+function hasRunningBackgroundCommand(s: BridgeSession): boolean {
+  const background = s.backgroundCommands
+  return !!background && background.sessionId === s.acpSessionId && background.calls.size > 0
+}
+
 /**
  * Signature of the MCP tool set that `agy acp` actually sees for a session
  * (`tools/list` is fetched once at session/new and cached per acpSessionId).
@@ -407,6 +415,20 @@ function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
   return `code:${snap.toolSignature}${appendKey ? "\0append" : ""}`
+}
+
+async function selectModel(proc: AcpProcess, sessionId: string, target: ReturnType<typeof resolveAcpModelTarget>) {
+  try {
+    await proc.setModel(sessionId, target.acpModelId)
+  } catch (error) {
+    if (error instanceof Error && API_ERROR_ABORT_PATTERN.test(error.message)) throw error
+    await proc.setConfigOption(sessionId, "model", target.baseModelId)
+    if (target.thoughtLevel) await proc.setConfigOption(sessionId, "thought_level", target.thoughtLevel)
+  }
+}
+
+function isTerminalToolStatus(status?: string): boolean {
+  return status === "completed" || status === "failed" || status === "error" || status === "cancelled"
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -820,8 +842,8 @@ export class SessionBridgeManager {
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
         dangerouslySkipPermissions: false,
-        onUpdate: (_sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update)
+        onUpdate: (sid, update) => {
+          if (holder.owner) this.handleAcpUpdate(holder.owner, update, sid)
         },
         onPermissionRequest: (params) =>
           holder.owner
@@ -876,7 +898,7 @@ export class SessionBridgeManager {
     // Only genuinely idle warmed sessions count: an in-flight start, a live
     // turn, a foreground reservation, a dead proc, or a torn-down session
     // means there's nothing to bound.
-    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || !s.acpSessionId) return
+    if (!s || hasRunningBackgroundCommand(s) || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || !s.acpSessionId) return
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
@@ -884,6 +906,7 @@ export class SessionBridgeManager {
         const v = this.sessions.get(id)
         return (
           !!v &&
+          !hasRunningBackgroundCommand(v) &&
           !v.activeTurn &&
           !v.startLock &&
           !(v.foregroundCount && v.foregroundCount > 0) &&
@@ -1228,11 +1251,12 @@ export class SessionBridgeManager {
       id: textId,
       ...meta,
     })
+    const { usage, billing } = turnUsage(turn)
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage),
-      providerMetadata: { [ACP_PROVIDER_ID]: { ...meta.providerMetadata[ACP_PROVIDER_ID], usageStatus: turn.promptResult?.usage ? "partial" : "unavailable" } },
+      usage,
+      providerMetadata: { [ACP_PROVIDER_ID]: { ...meta.providerMetadata[ACP_PROVIDER_ID], ...billing, usageStatus: turn.promptResult?.usage ? "partial" : "unavailable" } },
     })
     const ctrl = this.detachController(turn)
     try {
@@ -1385,7 +1409,7 @@ export class SessionBridgeManager {
         // freshSession=true arms the plain-text handoff so history is preserved.
         const guidance = s.codeModeEnabled ? opts?.guidance : undefined
         const appendKey = appendKeyFor(s.proc, guidance)
-        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, appendKey)) {
+        if (!hasRunningBackgroundCommand(s) && s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, appendKey)) {
           const proc = s.proc
           const staleId = s.acpSessionId
           try {
@@ -1503,7 +1527,7 @@ export class SessionBridgeManager {
         proc = this.createProcFn({
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+          onUpdate: (sid, update) => this.handleAcpUpdate(s, update, sid),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
           onExit: (code, signal, tail) => {
@@ -1990,6 +2014,7 @@ export class SessionBridgeManager {
     }
     // Remaining open native tools block the normal flush. A question with no
     // identifiable native call may still ask the user, so it is not dropped.
+    this.releaseBackgroundCommands(s, turn)
     if (turn.activeNativeTools.size > 0 && !bypass) return
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
@@ -2129,7 +2154,32 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
+  // A new MCP request or a settled prompt shows that agy has returned control.
+  // Complete the launch tool part at that boundary; only a terminal ACP update reports exit.
+  private releaseBackgroundCommands(s: BridgeSession, turn: ActiveTurn): void {
+    if (!turn.daemonCalls?.size || !s.acpSessionId) return
+    if (s.backgroundCommands?.sessionId !== s.acpSessionId) {
+      s.backgroundCommands = { sessionId: s.acpSessionId, calls: new Set() }
+    }
+    this.closeOpenBlocks(turn)
+    for (const id of turn.daemonCalls) {
+      const toolName = turn.activeNativeTools.get(id)
+      if (!toolName) continue
+      turn.activeNativeTools.delete(id)
+      s.backgroundCommands.calls.add(id)
+      this.emitPart(turn, {
+        type: "tool-result",
+        toolCallId: id,
+        toolName,
+        result: { status: "background", message: "agy continued without waiting for this command to exit." },
+        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      })
+    }
+    turn.daemonCalls.clear()
+  }
+
+  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate, sessionId?: string): void {
+    if (s.acpSessionId && sessionId && sessionId !== s.acpSessionId) return
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
@@ -2144,9 +2194,33 @@ export class SessionBridgeManager {
       return
     }
 
+    const background = s.backgroundCommands
+    if ((kind === "tool_call_update" || kind === "tool_call") && background &&
+        background.sessionId === sessionId && update.toolCallId && background.calls.has(update.toolCallId)) {
+      if (isTerminalToolStatus(update.status)) {
+        background.calls.delete(update.toolCallId)
+        const description = `Antigravity background command ${update.toolCallId}: ${update.status}`
+        Effect.runFork(this.ctx.session.synthetic({
+          sessionID: s.sessionID as any,
+          text: description,
+          description,
+          resume: false,
+        }).pipe(Effect.catch(() => Effect.void)))
+      }
+      return
+    }
+
     const turn = s.activeTurn
     if (!turn || turn.abortedOnApiError) return
 
+    if (kind === "usage_update") {
+      const { used, size } = update
+      if (typeof used === "number" && Number.isSafeInteger(used) && used > 0 &&
+          typeof size === "number" && Number.isSafeInteger(size) && used <= size) {
+        turn.contextTokens = used
+      }
+      return
+    }
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
@@ -2303,7 +2377,13 @@ export class SessionBridgeManager {
         })
       }
 
-      if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
+      const input = update.rawInput ?? update.args
+      if ((update.kind === "execute" || displayName === "acp_execute" || displayName === "acp_run_command") &&
+          input && typeof input === "object" && "IsDaemon" in input && input.IsDaemon === true) {
+        ;(turn.daemonCalls ??= new Set()).add(callId)
+      }
+      if (isTerminalToolStatus(status)) {
+        turn.daemonCalls?.delete(callId)
         turn.activeNativeTools.delete(callId)
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
@@ -2384,17 +2464,19 @@ export class SessionBridgeManager {
     turn.dispatchedCallIds.clear()
 
     this.closeOpenBlocks(turn)
+    this.releaseBackgroundCommands(s, turn)
     this.finishUnconfirmedNativeTools(turn)
 
     const stopReason = turn.promptResult?.stopReason
     const unified: LanguageModelV3FinishReason["unified"] =
       stopReason === "max_tokens" ? "length" : "stop"
 
+    const { usage, billing } = turnUsage(turn)
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, usageStatus: !turn.promptResult?.usage ? "unavailable" : stopReason === "cancelled" ? "partial" : "complete" } },
+      usage,
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...billing, usageStatus: !turn.promptResult?.usage ? "unavailable" : stopReason === "cancelled" ? "partial" : "complete" } },
     })
 
     const ctrl = this.detachController(turn)
@@ -2442,6 +2524,77 @@ export class SessionBridgeManager {
     })
   }
 
+  private async summarize(modelID: string, variant: string | undefined, options: LanguageModelV3CallOptions) {
+    await this.loadPersistedCooldown()
+    const checkCooldown = () => {
+      const cooldown = this.cooldownForModel(modelID)
+      if (cooldown) throw new Error(`Antigravity compaction blocked by cooldown: ${cooldown.reason}`)
+    }
+    options.abortSignal?.throwIfAborted()
+    checkCooldown()
+    let upstreamError: Error | undefined
+    const halt = (message: string) => {
+      upstreamError = new Error(message)
+      this.tripCircuitBreaker(message, isGlobalBreakerError(message) ? "global" : quotaBucketForModel(modelID))
+    }
+    const text: string[] = []
+    let errorTail = ""
+    let nativeID: string | undefined
+    const proc = this.createProcFn({
+      cwd: this.defaultCwd,
+      dangerouslySkipPermissions: false,
+      onPermissionRequest: async () => ({ outcome: "cancelled" }),
+      onElicitation: async () => ({ action: "decline" }),
+      onUpdate: (sid, update) => {
+        if (sid !== nativeID || update.sessionUpdate !== "agent_message_chunk") return
+        const block = update.content
+        if (!block || !("text" in block) || typeof block.text !== "string" || upstreamError) return
+        text.push(block.text)
+        const recent = errorTail + block.text
+        errorTail = recent.slice(-64)
+        if (API_ERROR_ABORT_PATTERN.test(recent)) {
+          halt(recent)
+          proc.killImmediate()
+        }
+      },
+    })
+    this.activeProcs.add(proc)
+    try {
+      options.abortSignal?.throwIfAborted()
+      await proc.initialize()
+      await proc.authenticate()
+      const session = await proc.newSession({ cwd: this.defaultCwd, mcpServers: [] })
+      if (!session?.sessionId) throw new Error("Missing ACP summary session ID")
+      const sid = String(session.sessionId)
+      nativeID = sid
+      await selectModel(proc, sid, resolveAcpModelTarget(this.catalog, modelID, variant))
+      options.abortSignal?.throwIfAborted()
+      checkCooldown()
+      const result = await proc.prompt(sid, compactionPrompt(options.prompt), { signal: options.abortSignal })
+      if (upstreamError) throw upstreamError
+      if (result.stopReason !== "end_turn" && result.stopReason !== "max_tokens") {
+        throw new Error(`Antigravity summary stopped: ${result.stopReason}`)
+      }
+      return { stream: new ReadableStream<LanguageModelV3StreamPart>({
+        start(controller) {
+          controller.enqueue({ type: "stream-start", warnings: [] })
+          controller.enqueue({ type: "text-start", id: "summary" })
+          controller.enqueue({ type: "text-delta", id: "summary", delta: text.join("") })
+          controller.enqueue({ type: "text-end", id: "summary" })
+          controller.enqueue({ type: "finish", finishReason: { unified: result.stopReason === "max_tokens" ? "length" : "stop", raw: result.stopReason }, usage: buildUsage(result.usage) })
+          controller.close()
+        },
+      }) }
+    } catch (error) {
+      if (upstreamError) throw upstreamError
+      if (error instanceof Error && API_ERROR_ABORT_PATTERN.test(error.message) && !this.cooldownForModel(modelID)) halt(error.message)
+      throw error
+    } finally {
+      this.activeProcs.delete(proc)
+      await proc.dispose()
+    }
+  }
+
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
     return {
@@ -2456,6 +2609,7 @@ export class SessionBridgeManager {
         const reasonings: string[] = []
         let finishReason: LanguageModelV3FinishReason = { unified: "stop", raw: "stop" }
         let usage: LanguageModelV3Usage = buildUsage()
+        let providerMetadata: Extract<LanguageModelV3StreamPart, { type: "finish" }>["providerMetadata"]
 
         while (true) {
           const { done, value } = await reader.read()
@@ -2465,6 +2619,7 @@ export class SessionBridgeManager {
           else if (value.type === "finish") {
             finishReason = value.finishReason
             usage = value.usage
+            providerMetadata = value.providerMetadata
           } else if (value.type === "error") {
             throw value.error
           }
@@ -2476,6 +2631,7 @@ export class SessionBridgeManager {
           content,
           finishReason,
           usage,
+          providerMetadata,
           warnings: [],
         }
       },
@@ -2491,6 +2647,7 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        if (hdrs["x-opencode-request-kind"] === "compaction") return bridge.summarize(modelID, variant, options)
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -2660,7 +2817,13 @@ export class SessionBridgeManager {
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
         const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
-        if (needsHandoff) {
+        const checkpoint = hdrs["x-opencode-request-kind"] === "primary"
+          ? options.providerOptions?.[ACP_PROVIDER_ID]?.antigravityCheckpoint : undefined
+        const checkpointKey = `antigravity-acp:applied-checkpoint:${sessionID}`
+        const applyCheckpoint = typeof checkpoint === "string" &&
+          !hasRunningBackgroundCommand(s) &&
+          checkpoint !== await Effect.runPromise(bridge.ctx.storage.get(checkpointKey))
+        if ((needsHandoff || applyCheckpoint) && !hasRunningBackgroundCommand(s)) {
           await bridge.softResetForHandoff(sessionID)
         }
 
@@ -2705,15 +2868,13 @@ export class SessionBridgeManager {
         const applyModelTarget = async (): Promise<void> => {
           if (s.lastModelId !== target.acpModelId) {
             try {
-              await proc.setModel(acpSessionId, target.acpModelId)
-            } catch {
-              // Fallback to configOptions if combined ID isn't accepted on a model update
-              await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
-              if (target.thoughtLevel) {
-                await proc
-                  .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
+              await selectModel(proc, acpSessionId, target)
+            } catch (error) {
+              if (error instanceof Error && API_ERROR_ABORT_PATTERN.test(error.message)) {
+                bridge.tripCircuitBreaker(error.message, isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID))
+                throw error
               }
+              // Older ACP agents expose neither model selection API.
             }
             s.lastModelId = target.acpModelId
           }
@@ -2761,8 +2922,11 @@ export class SessionBridgeManager {
           // now that the first real turn consumed the handoff flag.
           await bridge.runStorageSet(sessionID, acpSessionId, s.installedAppendKey)
         }
-        const promptBlocks =
-          needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+        const promptBlocks = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
+          ? options.prompt.at(-1)?.role === "user"
+            ? [...compactionPrompt(options.prompt.slice(0, -1)), ...buildThinAcpPromptBlocks(options.prompt.slice(-1))]
+            : compactionPrompt(options.prompt)
+          : needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
             : buildThinAcpPromptBlocks(options.prompt)
 
@@ -2813,6 +2977,10 @@ export class SessionBridgeManager {
               if (guidanceChanged && s.activeTurn === turn && res.stopReason !== "cancelled") {
                 s.installedAppendKey = currentKey
                 await bridge.runStorageSet(sessionID, acpSessionId, currentKey)
+                if (s.activeTurn !== turn || bridge.disposed) return
+              }
+              if (applyCheckpoint && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                await Effect.runPromise(bridge.ctx.storage.set(checkpointKey, checkpoint).pipe(Effect.ignore))
                 if (s.activeTurn !== turn || bridge.disposed) return
               }
               const latest = newUpdates.at(-1)

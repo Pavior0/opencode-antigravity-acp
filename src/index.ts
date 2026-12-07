@@ -118,9 +118,23 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      const verifiedCheckpoints = new Map<string, string>()
       yield* ctx.session.hook("context", (input) =>
         Effect.gen(function* () {
           if (input.model.providerID === ACP_PROVIDER_ID) {
+            const first = input.messages.find(message => message.role !== "system")
+            if (first?.role === "user" && first.id && first.content.some(part =>
+              part.type === "text" && part.text.startsWith("<conversation-checkpoint>"))) {
+              const committed = verifiedCheckpoints.get(input.sessionID) === first.id || (yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+                Effect.map(messages => messages.some(message =>
+                  message.type === "compaction" && message.status === "completed" && message.id === first.id)),
+                Effect.orElseSucceed(() => false),
+              ))
+              if (committed) {
+                verifiedCheckpoints.set(input.sessionID, first.id)
+                input.options.antigravityCheckpoint = first.id
+              }
+            }
             bridge.captureToolResults(input.sessionID, input.messages)
             sanitizeForAcpModel(input.messages as any[])
             bridge.updateContextSnapshot(input.sessionID, {
