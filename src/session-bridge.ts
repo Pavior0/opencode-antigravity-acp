@@ -5,9 +5,10 @@ import type {
   LanguageModelV3StreamPart,
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
+import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
-import { Effect } from "effect"
+import { Effect, Schema } from "effect"
 import {
   AcpProcess,
   AgyNotFoundError,
@@ -29,9 +30,12 @@ import {
   API_ERROR_ABORT_PATTERN,
   CODE_MODE_ROUTING,
   readCodeModeGuidance,
+  type CodeModeGuidance,
+  readCatalogUpdates,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
+  mcpFileContent,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
 } from "./history-sanitizer.js"
@@ -93,6 +97,7 @@ export interface SessionContextSnapshot {
 }
 
 export interface SessionPublicState {
+  readonly recovery: string | null
   readonly sessionID: string
   readonly mode: AcpMode
   readonly codeModeEnabled: boolean
@@ -114,6 +119,8 @@ interface PendingMcpCall {
   emittedToOpenCode: boolean
   resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
+  hostError?: boolean
+  hostContent?: McpCallToolResult["content"]
   abortCleanup?: () => void
   /** agy's own pending ask_question call, closed when the question is shown. */
   readonly nativeToolCallId?: string
@@ -146,6 +153,7 @@ interface ActiveTurn {
 }
 
 interface BridgeSession {
+  recovery?: string
   readonly sessionID: string
   cwd: string
   mode: AcpMode
@@ -181,7 +189,7 @@ interface BridgeSession {
   settlingPrompt?: Promise<void>
   /** Foreground reservations held by live doStream turns (excluded from idle LRU). */
   foregroundCount?: number
-  lastContextUsed?: number
+  deliveredCatalogUpdate?: { sessionId: string; id: string }
   /**
    * Signature of the MCP tool set actually served to `acpSessionId` at
    * session/new time (`agy acp` fetches `tools/list` once and caches it).
@@ -199,6 +207,8 @@ interface WarmSpare {
   holder: { owner?: BridgeSession }
 }
 
+const CATALOG_CURSOR_KEY_PREFIX = "antigravity-acp:catalog-cursor:"
+const decodeCatalogCursor = Schema.decodeUnknownEffect(Schema.Struct({ sessionId: Schema.String, id: Schema.String }))
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
@@ -277,30 +287,17 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
 }
 
-function buildUsage(
-  raw?: AcpPromptResult["usage"],
-  activeContextUsed?: number,
-): LanguageModelV3Usage {
-  const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
-  const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
-  const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
-  const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
-  const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
-  const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
-  const derivedInputFromTotal =
-    rawTotal !== undefined && rawOutput !== undefined
-      ? Math.max(0, rawTotal - rawOutput)
-      : undefined
-  const fallbackContext =
-    typeof activeContextUsed === "number" &&
-    Number.isFinite(activeContextUsed) &&
-    activeContextUsed > 0
-      ? activeContextUsed
-      : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
+  const asNum = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+  const rawInput = asNum(raw?.inputTokens) ?? asNum(raw?.input_tokens)
+  const rawOutput = asNum(raw?.outputTokens) ?? asNum(raw?.output_tokens)
+  const rawCacheRead = asNum(raw?.cachedReadTokens) ?? asNum(raw?.cached_read_tokens)
+  const rawCacheWrite = asNum(raw?.cachedWriteTokens) ?? asNum(raw?.cached_write_tokens)
+  const rawReasoning = asNum(raw?.thoughtTokens) ?? asNum(raw?.thought_tokens)
+  const reasoning = rawReasoning !== undefined && rawOutput !== undefined ? Math.min(rawReasoning, rawOutput) : rawReasoning
+  // agy 1.5 reports cache reads separately from inputTokens.
+  const inputTotal = rawInput === undefined ? undefined : rawInput + (rawCacheRead ?? 0)
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
       ? Math.min(rawCacheRead, inputTotal)
@@ -371,9 +368,32 @@ function buildDescriptors(
   return { mcpDescriptors, mcpSafeToOriginal }
 }
 
-function appendKeyFor(proc: AcpProcess, guidance?: string): string | undefined {
+const guidanceSources = ["routing", "catalog", "agents"] as const
+
+function initialGuidance(guidance?: CodeModeGuidance) {
+  return guidance && guidanceSources.map(source => guidance[source]).filter(Boolean).join("\n\n")
+}
+
+function appendKeyFor(proc: AcpProcess, guidance?: CodeModeGuidance): string | undefined {
   if (!guidance || !proc.systemPromptAppendMode) return undefined
-  return createHash("sha256").update(proc.systemPromptAppendMode).update("\0").update(guidance).digest("hex")
+  return ["sources-v1", ...guidanceSources.map(source =>
+    guidance[source] ? createHash("sha256").update(guidance[source]).digest("hex") : "",
+  )].join(":")
+}
+
+function guidanceDelta(previous: string | undefined, current: string, guidance: CodeModeGuidance, proc: AcpProcess) {
+  const before = previous?.split(":")
+  if (before?.[0] !== "sources-v1") {
+    // Older installations stored only a digest of the joined text.
+    const legacy = createHash("sha256").update(proc.systemPromptAppendMode!).update("\0").update(initialGuidance(guidance)!).digest("hex")
+    if (legacy === previous) return []
+  }
+  const after = current.split(":")
+  return guidanceSources.flatMap((source, index) => {
+    if (before?.[index + 1] === after[index + 1]) return []
+    const text = guidance[source]
+    return [text ? `Updated OpenCode ${source} instructions:\n\n${text}` : `The previous OpenCode ${source} instructions no longer apply.`]
+  })
 }
 
 /**
@@ -386,7 +406,7 @@ function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}${appendKey ? `\0append:${appendKey}` : ""}`
+  return `code:${snap.toolSignature}${appendKey ? "\0append" : ""}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -568,6 +588,27 @@ export class SessionBridgeManager {
       return changed
     } catch {
       return false
+    }
+  }
+
+  captureToolResults(sessionID: string, messages: SessionContext["messages"]): void {
+    const turn = this.sessions.get(sessionID)?.activeTurn
+    if (!turn?.dispatchedCallIds.size) return
+    // OpenCode lowers errors to text and groups image attachments after the tool
+    // message. At this boundary both still belong to their original call ID.
+    for (const message of messages) {
+      if (message.role !== "tool" && message.role !== "assistant") continue
+      for (const part of message.content) {
+        if (part.type !== "tool-result") continue
+        const call = turn.pendingMcpCalls.get(part.id)
+        if (!call) continue
+        if (part.result.type === "error") call.hostError = true
+        if (part.result.type === "content" && part.result.value.some(item => item.type === "file" && item.mime.startsWith("image/"))) {
+          call.hostContent = part.result.value.map(item =>
+            item.type === "file" ? mcpFileContent(item.mime, item.uri) : item,
+          )
+        }
+      }
     }
   }
 
@@ -887,6 +928,7 @@ export class SessionBridgeManager {
       mode: s?.mode ?? "auto",
       codeModeEnabled: s?.codeModeEnabled ?? true,
       starting: Boolean(s?.startLock),
+      recovery: s?.acpSessionId ? s.recovery ?? null : null,
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
       busy: Boolean(s?.activeTurn),
@@ -986,7 +1028,6 @@ export class SessionBridgeManager {
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1080,7 +1121,6 @@ export class SessionBridgeManager {
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.settlingPrompt = undefined
-        s.lastContextUsed = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -1191,8 +1231,8 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      ...meta,
+      usage: buildUsage(turn.promptResult?.usage),
+      providerMetadata: { [ACP_PROVIDER_ID]: { ...meta.providerMetadata[ACP_PROVIDER_ID], usageStatus: turn.promptResult?.usage ? "partial" : "unavailable" } },
     })
     const ctrl = this.detachController(turn)
     try {
@@ -1227,7 +1267,8 @@ export class SessionBridgeManager {
         this.finishTurnCleanStop(
           s,
           s.activeTurn,
-          "Plugin reloaded (e.g. file saved during development) — agy sessions were torn down. Send a new message to continue; history restores via text handoff.",
+          "Plugin unloaded during this turn. Send a new message to continue. " +
+            (s.activeTurn.promptResult?.usage ? "Reported token usage may be incomplete." : "No token usage report was received for this turn."),
           "plugin_unloaded",
           true,
         )
@@ -1299,15 +1340,17 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async runStorageRemove(sessionID: string): Promise<void> {
-    try {
-      await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
-    } catch {}
+  private runStorageRemove(sessionID: string): Promise<void> {
+    return Effect.runPromise(Effect.forEach(
+      [STORAGE_KEY_PREFIX, CATALOG_CURSOR_KEY_PREFIX],
+      (prefix) => this.ctx.storage.remove(`${prefix}${sessionID}`).pipe(Effect.ignore),
+      { concurrency: 2, discard: true },
+    ))
   }
 
   private async ensureAcpSession(
     s: BridgeSession,
-    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean; readonly guidance?: string },
+    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean; readonly guidance?: CodeModeGuidance },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
     // Join in-flight work instead of fanning out: every waiter that survives a
@@ -1368,9 +1411,10 @@ export class SessionBridgeManager {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers, systemPromptAppend: guidance })
+            const res = await proc.newSession({ cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
+            s.recovery = "Started a new agy conversation because the session tools or instructions changed."
             s.installedAppendKey = appendKey
             s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
             s.lastModelId = undefined
@@ -1508,15 +1552,19 @@ export class SessionBridgeManager {
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
         if (this.disposed) throw new PluginDisposedError()
         let res: any
-        if (storedId && previousKey === appendKey) {
+        if (storedId && Boolean(previousKey) === Boolean(appendKey)) {
           try {
             const resumed = await proc.resumeSession({
               sessionId: storedId,
               cwd: s.cwd,
               mcpServers,
-              systemPromptAppend: guidance,
             })
             res = { ...resumed, sessionId: storedId }
+            const cursor = await Effect.runPromise(this.ctx.storage.get(`${CATALOG_CURSOR_KEY_PREFIX}${s.sessionID}`).pipe(
+              Effect.flatMap(decodeCatalogCursor),
+              Effect.orElseSucceed(() => undefined),
+            ))
+            if (cursor?.sessionId === storedId) s.deliveredCatalogUpdate = cursor
           } catch {
             res = undefined
           }
@@ -1529,7 +1577,7 @@ export class SessionBridgeManager {
           res = await proc.newSession({
             cwd: s.cwd,
             mcpServers,
-            systemPromptAppend: guidance,
+            systemPromptAppend: initialGuidance(guidance),
           })
         }
 
@@ -1549,7 +1597,10 @@ export class SessionBridgeManager {
         }
         s.proc = proc
         s.acpSessionId = String(res.sessionId)
-        s.installedAppendKey = appendKey
+        s.recovery = !storedId ? undefined : !freshSession ? "Resumed the saved agy conversation."
+          : Boolean(previousKey) !== Boolean(appendKey) ? "Started a new agy conversation because the session instructions changed."
+          : "Started a new agy conversation because the saved one could not be resumed."
+        s.installedAppendKey = freshSession ? appendKey : previousKey
         s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
@@ -1563,7 +1614,7 @@ export class SessionBridgeManager {
         if (freshSession && opts?.markFreshHandoff && storedId) {
           s.pendingFreshHandoff = true
         } else {
-          await this.runStorageSet(s.sessionID, s.acpSessionId, appendKey)
+          await this.runStorageSet(s.sessionID, s.acpSessionId, s.installedAppendKey)
         }
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
@@ -1837,7 +1888,7 @@ export class SessionBridgeManager {
       this.scheduleFlushToolCalls(s, turn)
     })
     if (result.isError) return undefined
-    const parsed = parseQuestionToolAnswers(result.content.map((c) => c.text).join("\n"), questions)
+    const parsed = parseQuestionToolAnswers(result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n"), questions)
     if (!parsed) this.diag(s, "question bridge: could not parse OpenCode answers")
     return parsed
   }
@@ -1971,6 +2022,10 @@ export class SessionBridgeManager {
       })
     }
 
+    this.finishToolStep(turn)
+  }
+
+  private finishToolStep(turn: ActiveTurn): void {
     const finishReason: LanguageModelV3FinishReason = {
       unified: "tool-calls",
       raw: "tool_calls",
@@ -2085,13 +2140,6 @@ export class SessionBridgeManager {
             Effect.catch(() => Effect.void),
           ),
         )
-      }
-      return
-    }
-
-    if (kind === "usage_update") {
-      if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-        s.lastContextUsed = update.used
       }
       return
     }
@@ -2345,8 +2393,8 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
-      usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      usage: buildUsage(turn.promptResult?.usage),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, usageStatus: !turn.promptResult?.usage ? "unavailable" : stopReason === "cancelled" ? "partial" : "complete" } },
     })
 
     const ctrl = this.detachController(turn)
@@ -2459,33 +2507,25 @@ export class SessionBridgeManager {
               }
 
               // Feed OpenCode's tool results back into the waiting HTTP MCP calls
-              for (const callId of [...existingTurn.dispatchedCallIds]) {
+              for (const [callId, result] of matchedResults) {
                 existingTurn.dispatchedCallIds.delete(callId)
                 const pending = existingTurn.pendingMcpCalls.get(callId)
                 if (!pending) continue
                 existingTurn.pendingMcpCalls.delete(callId)
-                if (!pending.resolved) {
-                  pending.resolved = true
-                  try {
-                    pending.abortCleanup?.()
-                  } catch {}
-                  pending.abortCleanup = undefined
-                  const res = matchedResults.get(callId) ?? {
-                    text: "Tool result missing for " + callId,
-                    isError: true,
-                  }
-                  pending.resolve({
-                    content: [{ type: "text", text: res.text }],
-                    isError: res.isError,
-                  })
-                } else {
-                  try {
-                    pending.abortCleanup?.()
-                  } catch {}
-                  pending.abortCleanup = undefined
-                }
+                pending.abortCleanup?.()
+                pending.abortCleanup = undefined
+                if (pending.resolved) continue
+                pending.resolved = true
+                pending.resolve({
+                  content: pending.hostContent ?? result.content,
+                  isError: pending.hostError ?? result.isError,
+                })
               }
 
+              if (existingTurn.dispatchedCallIds.size > 0) {
+                bridge.finishToolStep(existingTurn)
+                return
+              }
               if (existingTurn.promptSettled) {
                 if (existingTurn.promptError) {
                   bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
@@ -2726,16 +2766,30 @@ export class SessionBridgeManager {
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
             : buildThinAcpPromptBlocks(options.prompt)
 
+        const updates = guidance && s.codeModeEnabled ? readCatalogUpdates(options) : []
+        const currentKey = guidance && s.codeModeEnabled ? appendKeyFor(proc, guidance) : undefined
+        const guidanceChanged = currentKey !== undefined && currentKey !== s.installedAppendKey
+        const delivered = s.deliveredCatalogUpdate
+        const lastIndex = delivered?.sessionId === acpSessionId ? updates.findIndex((update) => update.id === delivered.id) : -1
+        const newUpdates = updates.slice(lastIndex + 1)
+        if (newUpdates.length) {
+          promptBlocks.unshift({ type: "text", text: newUpdates.map((update) => update.text).join("\n\n") })
+        }
+
+        if (guidanceChanged && guidance) {
+          const changed = guidanceDelta(s.installedAppendKey, currentKey, guidance, proc)
+          if (changed.length) promptBlocks.unshift({ type: "text", text: changed.join("\n\n") })
+        }
+
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
-           activeNativeTools: new Map(),
+          activeNativeTools: new Map(),
           relayedUpdateIds: new Set(),
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
         }
-        s.lastContextUsed = undefined
         s.activeTurn = turn
         bridge.notifyChanged(sessionID)
 
@@ -2754,8 +2808,21 @@ export class SessionBridgeManager {
           )
           s.settlingPrompt = tracked
           pending
-            .then((res) => {
+            .then(async (res) => {
               if (turn.abortedOnApiError || bridge.disposed) return
+              if (guidanceChanged && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                s.installedAppendKey = currentKey
+                await bridge.runStorageSet(sessionID, acpSessionId, currentKey)
+                if (s.activeTurn !== turn || bridge.disposed) return
+              }
+              const latest = newUpdates.at(-1)
+              if (latest && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                const cursor = { sessionId: acpSessionId, id: latest.id }
+                s.deliveredCatalogUpdate = cursor
+                await Effect.runPromise(bridge.ctx.storage.set(`${CATALOG_CURSOR_KEY_PREFIX}${sessionID}`, cursor)
+                  .pipe(Effect.ignore))
+                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+              }
               turn.promptSettled = true
               turn.promptResult = res
               s.lastError = null

@@ -3,6 +3,7 @@ import { Rpc } from "@opencode/plugin/rpc"
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
 export interface AcpSessionState {
+  readonly recovery: string | null
   readonly sessionID: string
   readonly mode: AcpMode
   readonly codeModeEnabled: boolean
@@ -32,6 +33,7 @@ const stateSchema = {
     mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
     codeModeEnabled: { type: "boolean" },
     starting: { type: "boolean" },
+    recovery: { anyOf: [{ type: "string" }, { type: "null" }] },
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
     connected: { type: "boolean" },
     busy: { type: "boolean" },
@@ -45,6 +47,7 @@ const stateSchema = {
     "mode",
     "codeModeEnabled",
     "starting",
+    "recovery",
     "acpSessionId",
     "connected",
     "busy",

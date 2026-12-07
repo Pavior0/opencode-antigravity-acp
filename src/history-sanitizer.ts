@@ -7,13 +7,18 @@ import type { SessionContext } from "@opencode/plugin/effect/session"
 import { Option, Schema } from "effect"
 import type { AcpContentBlock } from "./acp-client.js"
 
+import type { McpResultContent, McpCallToolResult } from "./mcp-relay.js"
+
 export const ACP_PROVIDER_ID = "antigravity-acp"
 
 export const CODE_MODE_GUIDANCE_OPTION = "antigravityCodeModeGuidance"
-const CODE_MODE_INSTRUCTIONS = "core/codemode"
+export const CODE_MODE_UPDATES_OPTION = "antigravityCodeModeUpdates"
+export const CODE_MODE_INSTRUCTIONS = "core/codemode"
 export const CODE_MODE_AGENTS_INSTRUCTIONS = "core/codemode-agents"
 export const CODE_MODE_ROUTING =
-  "For workspace tools, call the `oc` MCP server's `execute` tool. Inside `execute`, call `await search({ query: \"what you need\" })`, then call the tool using the exact path and signature returned by search."
+  "Use OpenCode (the `oc` MCP server) as your first choice for tool calls. " +
+  "Follow the current OpenCode tool descriptions and Code Mode catalog for how to discover and call tools. " +
+  "Use a native Antigravity tool only when OpenCode offers no suitable capability. A permission denial is not a reason to switch tools."
 
 const decodeInstructionMetadata = Schema.decodeUnknownOption(
   Schema.Struct({
@@ -27,7 +32,7 @@ function hasVisibleInstruction(visible: string, source: string): boolean {
   return source.trim().length > 0 && `\n\n${visible.trim()}\n\n`.includes(`\n\n${source.trim()}\n\n`)
 }
 
-export function extractCodeModeAgentsGuidance({ system, tools }: Pick<SessionContext, "system" | "tools">): string | undefined {
+export function extractCodeModeInstructions(system: SessionContext["system"]) {
   const instructions = new Map<string, string>()
   for (const part of system) {
     const metadata = decodeInstructionMetadata(part.metadata)
@@ -38,8 +43,10 @@ export function extractCodeModeAgentsGuidance({ system, tools }: Pick<SessionCon
       instructions.set(key, text.trim())
     }
   }
-  const guidance = instructions.get(CODE_MODE_AGENTS_INSTRUCTIONS)
-  if (!instructions.has(CODE_MODE_INSTRUCTIONS) || !guidance) return
+  return instructions
+}
+
+export function safeAgentsGuidance(guidance: string, tools: SessionContext["tools"]): string | undefined {
   const heading = guidance.split(/\r?\n/, 1)[0]
   // Hosts before the worker handles used the same guide even when the session denied subagents.
   if (heading === "## agent() and llm() in Code Mode" && !Object.hasOwn(tools, "subagent")) return
@@ -54,16 +61,55 @@ export function extractCodeModeAgentsGuidance({ system, tools }: Pick<SessionCon
   if (!UNSAFE_INTERNAL_SIGNATURE.test(safe)) return safe
 }
 
-export function readCodeModeGuidance(options: LanguageModelV3CallOptions): string | undefined {
+const guidanceSchema = Schema.Struct({
+  routing: Schema.String,
+  catalog: Schema.optional(Schema.String),
+  agents: Schema.optional(Schema.String),
+})
+export type CodeModeGuidance = typeof guidanceSchema.Type
+const decodeGuidance = Schema.decodeUnknownOption(guidanceSchema)
+
+export function readCodeModeGuidance(options: LanguageModelV3CallOptions): CodeModeGuidance | undefined {
   if (options.headers?.["x-opencode-request-kind"] !== "primary") return
   if (options.toolChoice?.type === "none") return
   if (options.toolChoice?.type === "tool" && options.toolChoice.toolName !== "execute") return
   if (!options.tools?.some((tool) => tool.type === "function" && tool.name === "execute")) return
   const guidance = options.providerOptions?.[ACP_PROVIDER_ID]?.[CODE_MODE_GUIDANCE_OPTION]
-  if (typeof guidance === "string" && guidance.trim() && !UNSAFE_INTERNAL_SIGNATURE.test(guidance)) return guidance
+  const decoded = decodeGuidance(typeof guidance === "string" ? { routing: guidance } : guidance)
+  if (Option.isSome(decoded) && decoded.value.routing.trim() &&
+      !Object.values(decoded.value).some(text => text && UNSAFE_INTERNAL_SIGNATURE.test(text))) return decoded.value
 }
 
-export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
+const decodeCatalogUpdates = Schema.decodeUnknownOption(
+  Schema.Array(Schema.Struct({ id: Schema.String, text: Schema.String })),
+)
+
+export function readCatalogUpdates(options: LanguageModelV3CallOptions) {
+  const value = options.providerOptions?.[ACP_PROVIDER_ID]?.[CODE_MODE_UPDATES_OPTION]
+  return Option.getOrElse(decodeCatalogUpdates(value), () => []).filter((update) => !UNSAFE_INTERNAL_SIGNATURE.test(update.text))
+}
+
+export function catalogUpdateText(text: string, sources: readonly unknown[]): string {
+  let catalog: string | undefined
+  if (sources.length === 1 && sources[0] === CODE_MODE_INSTRUCTIONS) {
+    catalog = text
+  } else if (
+    sources.length === 2 && sources[0] === CODE_MODE_INSTRUCTIONS && sources[1] === "core/skill-guidance" &&
+    text.startsWith("The Code Mode tool catalog has changed.")
+  ) {
+    // OpenCode joins source updates with a blank line. Only split at a known
+    // skill renderer heading; unknown combinations fall back to live discovery.
+    const boundary = text.search(/\n\n(?:New skills are available in addition to those previously listed:|The following skill IDs are no longer available and must not be used:|The following skills have changed\.|The available skills have changed\.)/)
+    if (boundary !== -1) catalog = text.slice(0, boundary)
+  }
+  if (catalog) {
+    const safe = stripInternalOpencodeNamespace(catalog)
+    if (safe && !UNSAFE_INTERNAL_SIGNATURE.test(safe)) return safe
+  }
+  return "The OpenCode tool catalog changed. Use current listings, or discover the current signature if search is available."
+}
+
+export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode[.\[]/i
 
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
@@ -256,19 +302,36 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
 export function extractToolResultsFromPrompt(
   prompt: LanguageModelV3Prompt,
   expectedCallIds: ReadonlySet<string>,
-): Map<string, { text: string; isError: boolean }> {
-  const results = new Map<string, { text: string; isError: boolean }>()
+): Map<string, McpCallToolResult> {
+  const results = new Map<string, McpCallToolResult>()
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]
     if (msg.role !== "tool" && msg.role !== "assistant") continue
     for (const part of msg.content) {
       if (part.type !== "tool-result") continue
       if (!expectedCallIds.has(part.toolCallId) || results.has(part.toolCallId)) continue
-      results.set(part.toolCallId, formatToolResultOutput(part.output))
+      if (part.output.type === "content") {
+        const content = part.output.value.map((block): McpResultContent => {
+          if (block.type === "text") return { type: "text", text: block.text }
+          if (block.type === "image-data" || block.type === "file-data") {
+            return mcpFileContent(block.mediaType, block.data)
+          }
+          return { type: "text", text: "url" in block ? `[Attachment URL: ${block.url}]` : "[Attachment]" }
+        })
+        results.set(part.toolCallId, { content, isError: false })
+      } else {
+        const result = formatToolResultOutput(part.output)
+        results.set(part.toolCallId, { content: [{ type: "text", text: result.text }], isError: result.isError })
+      }
     }
     if (results.size >= expectedCallIds.size) break
   }
   return results
+}
+
+export function mcpFileContent(mime: string, data: string): McpResultContent {
+  const bytes = mime.startsWith("image/") ? fileDataToBase64(data) : undefined
+  return bytes ? { type: "image", mimeType: mime, data: bytes } : { type: "text", text: `[Attachment ${mime}]` }
 }
 
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
@@ -747,8 +810,18 @@ export function stripInternalOpencodeNamespace(codemodeText: string): string {
   const lines = codemodeText.split(/\r?\n/)
   const kept: string[] = []
   let skippingNamespace = false
+  let skippingTool = false
 
   for (const line of lines) {
+    if (skippingTool) {
+      if (line.trim() && !/^\s*- /.test(line)) continue
+      skippingTool = false
+    }
+    if (/^\s*- tools\.opencode[.\[]/.test(line)) {
+      skippingTool = true
+      continue
+    }
+
     if (skippingNamespace) {
       if (line.startsWith("  ") || line.startsWith("\t")) {
         continue
@@ -758,6 +831,13 @@ export function stripInternalOpencodeNamespace(codemodeText: string): string {
 
     if (/^- opencode(?:\b|[(:])/.test(line)) {
       skippingNamespace = true
+      continue
+    }
+
+    const removed = /^The following tools are no longer available and must not be called: (.+)\.$/.exec(line)
+    if (removed && UNSAFE_INTERNAL_SIGNATURE.test(line)) {
+      const visible = removed[1].split(", ").filter((tool) => tool.startsWith("tools.") && !UNSAFE_INTERNAL_SIGNATURE.test(tool))
+      if (visible.length) kept.push("The following tools are no longer available and must not be called: " + visible.join(", ") + ".")
       continue
     }
 

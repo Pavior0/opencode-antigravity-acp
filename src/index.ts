@@ -6,7 +6,12 @@ import {
   CODE_MODE_AGENTS_INSTRUCTIONS,
   CODE_MODE_GUIDANCE_OPTION,
   CODE_MODE_ROUTING,
-  extractCodeModeAgentsGuidance,
+  CODE_MODE_UPDATES_OPTION,
+  catalogUpdateText,
+  CODE_MODE_INSTRUCTIONS,
+  extractCodeModeInstructions,
+  safeAgentsGuidance,
+  stripInternalOpencodeNamespace,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -116,35 +121,52 @@ export default Plugin.define({
       yield* ctx.session.hook("context", (input) =>
         Effect.gen(function* () {
           if (input.model.providerID === ACP_PROVIDER_ID) {
+            bridge.captureToolResults(input.sessionID, input.messages)
             sanitizeForAcpModel(input.messages as any[])
             bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
               tools: input.tools,
             })
-            const codeModeEnabled = bridge.getState(input.sessionID).codeModeEnabled
-            if (codeModeEnabled && Object.hasOwn(input.tools, "execute")) {
-              const baseline = extractCodeModeAgentsGuidance(input)
-              input.options[CODE_MODE_GUIDANCE_OPTION] = CODE_MODE_ROUTING
-              if (baseline) {
-                // The hook's model messages can lose the metadata on instruction notices.
-                // Consult the stored notices only when there could be a newer instruction.
-                const hasSystemMessage = input.messages.some((message) => message.role === "system")
-                const current = hasSystemMessage
-                  ? yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
-                      Effect.map((messages) =>
-                        !messages.some((message) => {
-                          if (message.type !== "system" || message.metadata?.notice !== "instructions") return false
-                          const sources = message.metadata.instructionSources
-                          return !Array.isArray(sources) || sources.includes(CODE_MODE_AGENTS_INSTRUCTIONS)
-                        }),
-                      ),
-                      Effect.orElseSucceed(() => false),
-                    )
-                  : true
-                if (current) input.options[CODE_MODE_GUIDANCE_OPTION] = `${CODE_MODE_ROUTING}\n\n${baseline}`
+            const { codeModeEnabled, busy } = bridge.getState(input.sessionID)
+            const returningToolResult = busy && input.messages.at(-1)?.role === "tool"
+            if (codeModeEnabled && !returningToolResult && Object.hasOwn(input.tools, "execute")) {
+              const sources = extractCodeModeInstructions(input.system)
+              if (input.messages.some((message) => message.role === "system")) {
+                const notices = yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+                  Effect.map((messages) => messages.filter((message) => message.type === "system")),
+                  Effect.orElseSucceed(() => undefined),
+                )
+                if (!notices) sources?.clear()
+                else {
+                  const updates = []
+                  for (const message of notices) {
+                    if (message.metadata?.notice !== "instructions") continue
+                    const keys = message.metadata?.instructionSources
+                    if (!Array.isArray(keys) || keys.includes(CODE_MODE_AGENTS_INSTRUCTIONS)) {
+                      const agents = Array.isArray(keys) && keys.length === 1
+                        ? safeAgentsGuidance(message.text, input.tools) : undefined
+                      if (agents) sources?.set(CODE_MODE_AGENTS_INSTRUCTIONS, agents)
+                      else sources?.delete(CODE_MODE_AGENTS_INSTRUCTIONS)
+                    }
+                    if (!Array.isArray(keys) || keys.includes(CODE_MODE_INSTRUCTIONS)) {
+                      updates.push({ id: message.id, text: catalogUpdateText(message.text, Array.isArray(keys) ? keys : []) })
+                    }
+                  }
+                  input.options[CODE_MODE_UPDATES_OPTION] = updates
+                }
+              }
+              const catalog = sources?.get(CODE_MODE_INSTRUCTIONS)
+              const agents = sources?.get(CODE_MODE_AGENTS_INSTRUCTIONS)
+              input.options[CODE_MODE_GUIDANCE_OPTION] = {
+                routing: CODE_MODE_ROUTING,
+                catalog: catalog && stripInternalOpencodeNamespace(catalog),
+                agents: agents && safeAgentsGuidance(agents, input.tools),
               }
             }
+            // The OpenCode AI SDK adapter wraps chronological system messages as
+            // user text. Only the sanitized catalog notices belong in an ACP handoff.
+            input.messages = input.messages.filter((message) => message.role !== "system")
             input.system = []
             // Pure ACP still keeps `question` so agy's ask_question can be answered.
             if (!codeModeEnabled) {

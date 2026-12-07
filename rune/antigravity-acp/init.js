@@ -45,7 +45,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 for (const choice of options) {
                     if (choice.value === bridge || choice.value === state.mode) choice.label += "  ✓";
                 }
-                const next = await dialog.SelectAsync({ title, options, value: bridge });
+                const next = await dialog.SelectAsync({ title: state.recovery ? title + " · " + state.recovery : title, options, value: bridge });
                 if (!next || next === bridge || next === state.mode || !available(session.id)) return;
                 const tools = next === "code" || next === "pure";
                 const saved = tools

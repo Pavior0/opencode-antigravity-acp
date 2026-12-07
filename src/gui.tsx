@@ -686,6 +686,8 @@ export default Plugin.define({
             </div>
           </div>
 
+          <Show when={state()?.recovery}>{(message) => <p>{message()}</p>}</Show>
+
           <Show when={alertInfo()}>
             {(info) => (
               <div role="alert" class="agy-alert" data-tone={info().tone} title={info().text}>
