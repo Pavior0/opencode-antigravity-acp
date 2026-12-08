@@ -30,6 +30,7 @@ import {
   ACP_PROVIDER_ID,
   API_ERROR_ABORT_PATTERN,
   CODE_MODE_ROUTING,
+  OPENCODE_MCP_SERVER_NAME,
   readCodeModeGuidance,
   type CodeModeGuidance,
   readCatalogUpdates,
@@ -157,6 +158,7 @@ interface BridgeSession {
   lastError: string | null
   lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
+  readonly generatedMcpNames: Map<string, string>
   activeTurn?: ActiveTurn
   startLock?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
@@ -331,16 +333,24 @@ function turnUsage(turn: ActiveTurn) {
   }
 }
 
-function sanitizeMcpToolName(name: string, used: Set<string>): string {
-  let base = name.replace(/[^a-zA-Z0-9_-]/g, "_")
-  if (!base) base = "tool"
-  let candidate = base
-  let n = 2
-  while (used.has(candidate)) {
-    candidate = `${base}_${n++}`
-  }
-  used.add(candidate)
-  return candidate
+const MCP_TOOL_PREFIX = `mcp_${OPENCODE_MCP_SERVER_NAME}_`
+const MCP_NAME_LIMIT = 64 - MCP_TOOL_PREFIX.length
+const GENERATED_MCP_PREFIX = "_tool_"
+
+function mcpToolName(original: string, generatedNames: Map<string, string>): string | undefined {
+  // Keep literal names out of the generated namespace even when a tool is absent from the current catalog.
+  if (original.length <= MCP_NAME_LIMIT && /^[a-zA-Z0-9_-]+$/.test(original) &&
+      !original.startsWith(GENERATED_MCP_PREFIX)) return original
+
+  const hash = createHash("sha256").update(original, "utf16le").digest("base64url").slice(0, 22)
+  const stem = original.replace(/[^a-zA-Z0-9_-]/g, "_")
+    .slice(0, MCP_NAME_LIMIT - GENERATED_MCP_PREFIX.length - hash.length - 1)
+  const name = `${GENERATED_MCP_PREFIX}${stem}_${hash}`
+  // A retired alias still belongs to its original tool until the session is removed.
+  const owner = generatedNames.get(name)
+  if (owner !== undefined && owner !== original) return undefined
+  generatedNames.set(name, original)
+  return name
 }
 
 function enrichMcpToolDescription(toolName: string, rawDescription: string): string {
@@ -351,16 +361,15 @@ function enrichMcpToolDescription(toolName: string, rawDescription: string): str
 
 function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
-  includeNativeShadowed: boolean,
+  generatedNames: Map<string, string>,
 ): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
-  const used = new Set<string>()
   const mcpSafeToOriginal = new Map<string, string>()
   const mcpDescriptors: McpToolDescriptor[] = []
 
   for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID) continue
-    if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
-    const safeName = sanitizeMcpToolName(toolName, used)
+    if (toolName === ACP_PROVIDER_ID || NATIVE_SHADOWED_TOOLS.has(toolName)) continue
+    const safeName = mcpToolName(toolName, generatedNames)
+    if (safeName === undefined) continue
     mcpSafeToOriginal.set(safeName, toolName)
     mcpDescriptors.push({
       name: safeName,
@@ -400,13 +409,19 @@ function guidanceDelta(previous: string | undefined, current: string, guidance: 
 }
 
 function isOpenCodeRelayCall(s: BridgeSession, name: string, title: string | undefined, input: unknown): boolean {
-  if (name.startsWith("mcp_oc_")) return true
-  if (!input || typeof input !== "object" || !("ServerName" in input) || input.ServerName !== "oc" ||
+  const aliases = s.contextSnapshot?.mcpSafeToOriginal
+  if (!aliases) return false
+  if (name.startsWith(MCP_TOOL_PREFIX)) return aliases.has(name.slice(MCP_TOOL_PREFIX.length))
+  if (!input || typeof input !== "object" || !("ServerName" in input) || input.ServerName !== OPENCODE_MCP_SERVER_NAME ||
       !("ToolName" in input) || typeof input.ToolName !== "string") return false
   const target = input.ToolName
+  const alias = !aliases.has(target) && target.startsWith(MCP_TOOL_PREFIX)
+    ? target.slice(MCP_TOOL_PREFIX.length)
+    : target
+  const proxyTitle = title?.replace(/\?$/, "")
   const isProxy = name === "call_mcp_tool" ||
-    (name === "execute" && (title === `MCP Tool ${target}` || title === `MCP Tool ${target}?`))
-  return isProxy && !!s.contextSnapshot?.mcpSafeToOriginal.has(target)
+    (name === "execute" && (proxyTitle === `MCP Tool ${target}` || proxyTitle === `MCP Tool ${alias}`))
+  return isProxy && aliases.has(alias)
 }
 
 function hasRunningBackgroundCommand(s: BridgeSession): boolean {
@@ -423,8 +438,7 @@ function hasRunningBackgroundCommand(s: BridgeSession): boolean {
 function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
-  if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}${appendKey ? "\0append" : ""}`
+  return `code:${OPENCODE_MCP_SERVER_NAME}:${snap?.toolSignature ?? "__missing__"}${appendKey ? "\0append" : ""}`
 }
 
 async function selectModel(proc: AcpProcess, sessionId: string, target: ReturnType<typeof resolveAcpModelTarget>) {
@@ -739,6 +753,7 @@ export class SessionBridgeManager {
         cwd: this.defaultCwd,
         mode: "auto",
         codeModeEnabled: true,
+        generatedMcpNames: new Map(),
         lastError: null,
         startGeneration: 0,
       }
@@ -781,7 +796,7 @@ export class SessionBridgeManager {
       return
     }
     const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false)
+      ? buildDescriptors(input.tools, s.generatedMcpNames)
       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
@@ -996,7 +1011,7 @@ export class SessionBridgeManager {
     s.codeModeEnabled = codeModeEnabled
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false)
+        ? buildDescriptors(s.contextSnapshot.tools, s.generatedMcpNames)
         : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
       s.contextSnapshot = {
         ...s.contextSnapshot,
@@ -1422,23 +1437,16 @@ export class SessionBridgeManager {
         if (!hasRunningBackgroundCommand(s) && s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, appendKey)) {
           const proc = s.proc
           const staleId = s.acpSessionId
-          try {
-            if (s.codeModeEnabled) {
-              await this.mcpRelay.start()
-            }
-          } catch {}
+          if (s.codeModeEnabled) await this.mcpRelay.start()
           if (this.disposed) throw new PluginDisposedError()
-          let relayUrl = ""
-          try {
-            relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          } catch {}
+          const relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
           const mcpServers = s.codeModeEnabled
             ? [
                 {
                   type: "http" as const,
-                  name: "oc",
+                  name: "opencode",
                   url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(),
+                  headers: this.mcpRelay.authHeaders(s.sessionID),
                 },
               ]
             : []
@@ -1566,15 +1574,15 @@ export class SessionBridgeManager {
         // Unbounded waits above (initialize/authenticate, possibly gated for a
         // long time): re-check before touching storage or the ACP session.
         throwIfStale()
-        // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
+        // Code Mode by default: attaches the 'opencode' MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
         const mcpServers = codeModeEnabled
           ? [
               {
                 type: "http" as const,
-                name: "oc",
+                name: "opencode",
                 url: relayUrl,
-                headers: this.mcpRelay.authHeaders(),
+                headers: this.mcpRelay.authHeaders(s.sessionID),
               },
             ]
           : []

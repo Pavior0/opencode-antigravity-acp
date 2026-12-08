@@ -103,7 +103,7 @@ describe("McpRelayServer", () => {
     const relay = new McpRelayServer({
       getTools: () => [
         {
-          name: "mcp_oc_execute",
+          name: "execute",
           description: "Run JS code.\ntools.opencode.session_move({})\nSafe tool line.",
           inputSchema: { type: "object", properties: { code: { type: "string" } } },
         },
@@ -127,7 +127,7 @@ describe("McpRelayServer", () => {
         Accept: "application/json, text/event-stream",
         "Mcp-Protocol-Version": "2026-07-28",
         "Mcp-Method": "tools/list",
-        Authorization: `Bearer ${relay.token}`,
+        ...Object.fromEntries(relay.authHeaders("s1").map(({ name, value }) => [name, value])),
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -285,8 +285,8 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
           "call-1",
           {
             toolCallId: "call-1",
-            mcpName: "mcp_oc_execute",
-            openCodeToolName: "mcp_oc_execute",
+            mcpName: "execute",
+            openCodeToolName: "execute",
             args: {},
             emittedToOpenCode: false,
             resolved: false,
@@ -1009,10 +1009,10 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(factoryCalls.length).toBe(2)
     expect(ensured.acpSessionId).toBe("acp-1")
     expect(factoryCalls[1][0].disposed).toBe(false)
-    // Retry installed with the NEW mode: single oc MCP server.
+    // Retry installed with the new mode: the OpenCode MCP server.
     expect(factoryCalls[1][0].newSessionServers).toHaveLength(1)
     expect(factoryCalls[1][0].newSessionServers[0]).toHaveLength(1)
-    expect(factoryCalls[1][0].newSessionServers[0][0].name).toBe("oc")
+    expect(factoryCalls[1][0].newSessionServers[0][0].name).toBe("opencode")
     expect((bridge as any).getOrCreateSession("race-sess").proc).toBe(factoryCalls[1][0])
     expect(bridge.getState("race-sess").codeModeEnabled).toBe(true)
     await bridge.disposeAll()
@@ -2036,6 +2036,150 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     } as any)
     expect((bridge as any).sessions.get("sess-sig").contextSnapshot).toBe(snapC)
     await bridge.disposeAll()
+  })
+
+  test("MCP tool aliases stay stable and cannot dispatch a different host tool after catalog changes", async () => {
+    const sessionID = "sess-tool-alias"
+    const nativePermissions: string[] = []
+    const ctx = makeMockCtx()
+    ctx.permission.assert = ({ action }: { action: string }) => Effect.sync(() => void nativePermissions.push(action))
+    let requested: string[] = []
+    let replies: unknown[] = []
+    let proxy: Pick<AcpSessionUpdate, "name" | "kind" | "title" | "rawInput">
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      createProc: ({ onUpdate, onPermissionRequest }) => ({
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "native" }),
+        resumeSession: async () => ({}),
+        setModel: async () => {},
+        setMode: async () => {},
+        closeSession: async () => {},
+        dispose: async () => {},
+        prompt: async (id: string) => {
+          const toolCall = { toolCallId: "proxy", ...proxy }
+          const permission = await onPermissionRequest?.({
+            sessionId: id,
+            toolCall,
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          })
+          expect(permission).toEqual({ outcome: "selected", optionId: "allow" })
+          const foreignCall = {
+            toolCallId: "foreign",
+            kind: "execute",
+            title: `MCP Tool ${requested.at(-1)}`,
+            rawInput: { ServerName: "foreign", ToolName: requested.at(-1) },
+          }
+          await onPermissionRequest?.({
+            sessionId: id,
+            toolCall: foreignCall,
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          })
+          onUpdate?.(id, { sessionUpdate: "tool_call", status: "completed", ...foreignCall })
+          onUpdate?.(id, { sessionUpdate: "tool_call", status: "in_progress", ...toolCall })
+          replies = []
+          for (const name of requested) replies.push(await post("tools/call", { name, arguments: { value: "test" } }))
+          onUpdate?.(id, { sessionUpdate: "tool_call_update", toolCallId: "proxy", status: "completed" })
+          return { stopReason: "end_turn" }
+        },
+      }) as any,
+    })
+    async function post(method: string, params: { name?: string; arguments?: Record<string, unknown> } = {}) {
+      const response = await fetch(bridge.mcpRelay.urlForSession(sessionID), {
+        method: "POST",
+        headers: {
+          ...Object.fromEntries(bridge.mcpRelay.authHeaders(sessionID).map(({ name, value }) => [name, value])),
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "Mcp-Protocol-Version": "2026-07-28",
+          "Mcp-Method": method,
+          ...(params.name === undefined ? {} : { "Mcp-Name": params.name }),
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method,
+          params: {
+            ...params,
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(2500),
+      })
+      expect(response.status).toBe(200)
+      return response.json()
+    }
+    const catalog = (originals: string[]) => {
+      const tools = Object.fromEntries(originals.map((name) => [name, {
+        description: name,
+        input: { type: "object", properties: { value: { type: "string" } } },
+      }]))
+      bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "build", tools })
+    }
+    const aliases = async () => Object.fromEntries(
+      (await post("tools/list")).result.tools.map((tool: { name: string; description: string }) => [tool.description, tool.name]),
+    )
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": sessionID }
+    async function dispatch(names: string[], original: string, update: typeof proxy) {
+      requested = names
+      proxy = update
+      const turn = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "call test tool" }] }] })
+      const parts = await readAllParts(turn.stream)
+      const calls = parts.filter((part) => part.type === "tool-call")
+      expect(calls.map((part) => [part.toolName, part.providerExecuted])).toEqual([["acp_execute", true], [original, false]])
+      const continuation = await lm.doStream({
+        headers,
+        prompt: [{ role: "tool", content: [{
+          type: "tool-result", toolCallId: calls[1].toolCallId, toolName: original, output: { type: "text", value: "host result" },
+        }] }],
+      })
+      await readAllParts(continuation.stream)
+      expect(replies.at(-1)).toMatchObject({ result: { content: [{ type: "text", text: "host result" }] } })
+    }
+    const dotted = "workspace.read"
+    const slashed = "workspace/read"
+    const literal = "workspace_read"
+    const long = "x".repeat(80)
+    try {
+      catalog([dotted, slashed, literal, long])
+      await bridge.setMode(sessionID, "ask")
+      await bridge.start()
+      const first = await aliases()
+      expect(first[literal]).toBe(literal)
+      expect(new Set(Object.values(first)).size).toBe(4)
+      expect(`mcp_opencode_${first[long]}`.length).toBeLessThanOrEqual(64)
+
+      catalog([long, literal, "new_tool", slashed, dotted])
+      expect(await aliases()).toEqual({ ...first, new_tool: "new_tool" })
+      await dispatch([first[dotted]], dotted, { name: `mcp_opencode_${first[dotted]}` })
+
+      const lookalike = first[dotted]
+      catalog([lookalike, slashed, literal])
+      const changed = await aliases()
+      expect(changed[slashed]).toBe(first[slashed])
+      expect(changed[lookalike]).not.toBe(lookalike)
+      expect(Object.values(changed)).not.toContain(lookalike)
+      await dispatch([lookalike, changed[lookalike]], lookalike, {
+        kind: "execute",
+        title: `MCP Tool ${changed[lookalike]}?`,
+        rawInput: { ServerName: "opencode", ToolName: changed[lookalike] },
+      })
+      expect(replies[0]).toMatchObject({ error: { code: -32602 } })
+      await dispatch([changed[slashed]], slashed, {
+        name: "call_mcp_tool",
+        rawInput: { ServerName: "opencode", ToolName: `mcp_opencode_${changed[slashed]}` },
+      })
+      expect(nativePermissions).toEqual(["antigravity.execute", "antigravity.execute", "antigravity.execute"])
+
+      catalog([lookalike, dotted])
+      expect(await aliases()).toEqual({ [lookalike]: changed[lookalike], [dotted]: first[dotted] })
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("finding 11: buildAgySpawnEnv scrubs case-insensitively on win32 only", () => {

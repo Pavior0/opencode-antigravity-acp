@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto"
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import * as BunHttpServer from "@effect/platform-bun/BunHttpServer"
 import { Context, Effect, Exit, Layer, Schema, Scope } from "effect"
 import { McpProtocol, McpSchema, McpServer } from "effect/ai"
@@ -35,19 +35,23 @@ export function normalizeMcpInputSchema(schema: unknown): Record<string, unknown
     return { type: "object", properties: {} }
   }
   const copy: Record<string, unknown> = { ...schema }
-  if (!copy.type) copy.type = "object"
-  if (copy.type === "object" && !copy.properties) copy.properties = {}
-  delete copy.$schema
+  if (!Object.hasOwn(copy, "type")) copy.type = "object"
+  if (copy.type === "object" && !Object.hasOwn(copy, "properties")) copy.properties = {}
   return copy
 }
 
 const loopback = "127.0.0.1"
 const sessionPath = "/mcp/:sessionID"
-const decodeToolInput = Schema.decodeUnknownEffect(McpSchema.ToolJson)
+const pathForSession = (sessionID: string) => `/mcp/${encodeURIComponent(sessionID)}`
+const decodeTool = Schema.decodeUnknownEffect(McpSchema.Tool.check(
+  Schema.makeFilter(({ inputSchema }) =>
+    inputSchema.$schema === undefined || typeof inputSchema.$schema === "string" || "Expected $schema to be a string",
+  ),
+))
 const decodeToolResult = Schema.decodeUnknownEffect(McpSchema.CallToolResult)
 
 export class McpRelayServer {
-  readonly token = randomBytes(24).toString("hex")
+  private readonly authKey = randomBytes(32)
   private running?: { readonly scope: Scope.Closeable; readonly ready: Promise<void> }
   private stopping?: Promise<void>
   private port?: number
@@ -78,11 +82,16 @@ export class McpRelayServer {
 
   urlForSession(sessionID: string): string {
     if (this.port === undefined) throw new Error("McpRelayServer has not started")
-    return `http://${loopback}:${this.port}/mcp/${encodeURIComponent(sessionID)}`
+    return `http://${loopback}:${this.port}${pathForSession(sessionID)}`
   }
 
-  authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {
-    return [{ name: "Authorization", value: `Bearer ${this.token}` }]
+  authHeaders(sessionID: string): ReadonlyArray<{ readonly name: string; readonly value: string }> {
+    return [{ name: "Authorization", value: this.authorization(sessionID) }]
+  }
+
+  private authorization(sessionID: string): string {
+    const token = createHmac("sha256", this.authKey).update(pathForSession(sessionID)).digest("hex")
+    return `Bearer ${token}`
   }
 
   async stop(): Promise<void> {
@@ -109,29 +118,36 @@ export class McpRelayServer {
     const server = Context.get(context, HttpServer.HttpServer)
     if (server.address._tag === "UnixPathAddress") return yield* Effect.die(new Error("Expected a loopback TCP port"))
     const { port } = server.address
+    const reportedInvalidTools = new Map<string, Set<string>>()
     const routes = Layer.effectDiscard(Effect.gen({ self: this }, function* () {
       const router = yield* HttpRouter.HttpRouter
-      yield* router.add("*", sessionPath, this.handle(`http://${loopback}:${port}`))
+      yield* router.add("*", sessionPath, this.handle(`http://${loopback}:${port}`, reportedInvalidTools))
     }))
     yield* server.serve(yield* HttpRouter.toHttpEffect(routes))
     return port
   })
 
-  private readonly handle = Effect.fn("McpRelayServer.handle")(function* (this: McpRelayServer, origin: string) {
+  private readonly handle = Effect.fn("McpRelayServer.handle")(function* (
+    this: McpRelayServer,
+    origin: string,
+    reportedInvalidTools: Map<string, Set<string>>,
+  ) {
     const request = yield* HttpServerRequest.HttpServerRequest
-    if (request.headers.authorization !== `Bearer ${this.token}`) {
+    const { sessionID } = yield* HttpRouter.params
+    if (!sessionID) return HttpServerResponse.empty({ status: 404 })
+
+    const provided = Buffer.from(request.headers.authorization ?? "")
+    const expected = Buffer.from(this.authorization(sessionID))
+    if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) {
       return HttpServerResponse.empty({ status: 401, headers: { "www-authenticate": "Bearer" } })
     }
     if (request.headers.origin !== undefined && request.headers.origin !== origin) {
       return HttpServerResponse.empty({ status: 403 })
     }
-    const { sessionID } = yield* HttpRouter.params
-    if (!sessionID) return HttpServerResponse.empty({ status: 404 })
-
-    const catalog = this.handlers.getTools(sessionID)
+    const catalog = yield* this.readCatalog(sessionID, reportedInvalidTools)
     // Effect 4.1 registers tools at layer build. Each POST gets its own catalog snapshot.
     const protocol = McpServer.layerHttpRequestScoped({
-      name: "opencode-relay",
+      name: "opencode",
       version: "0.2.2",
       path: sessionPath,
       protocols: [McpProtocol.v2026_07_28],
@@ -143,19 +159,42 @@ export class McpRelayServer {
     return yield* handleMcp.pipe(Effect.map(HttpServerResponse.setHeader("cache-control", "private, no-store")))
   })
 
+  private readonly readCatalog = Effect.fn("McpRelayServer.readCatalog")(function* (
+    this: McpRelayServer,
+    sessionID: string,
+    reportedInvalidTools: Map<string, Set<string>>,
+  ) {
+    const tools: McpSchema.Tool[] = []
+    const invalid = new Set<string>()
+    for (const { name, description, inputSchema } of this.handlers.getTools(sessionID)) {
+      const tool = yield* Effect.result(decodeTool({
+        name,
+        description: typeof description === "string" ? stripUnsafeInternalLines(description) || `Tool: ${name}` : description,
+        inputSchema: inputSchema === undefined ||
+          (inputSchema !== null && typeof inputSchema === "object" && !Array.isArray(inputSchema))
+          ? normalizeMcpInputSchema(inputSchema)
+          : inputSchema,
+      }))
+      if (tool._tag === "Success") tools.push(tool.success)
+      else invalid.add(typeof name === "string" && name ? name : "<unnamed tool>")
+    }
+    const previous = reportedInvalidTools.get(sessionID)
+    const newlyInvalid = [...invalid].filter((name) => !previous?.has(name))
+    if (invalid.size > 0) reportedInvalidTools.set(sessionID, invalid)
+    else reportedInvalidTools.delete(sessionID)
+    if (newlyInvalid.length > 0) {
+      yield* Effect.logWarning("Skipping malformed MCP tool descriptors", { sessionID, tools: newlyInvalid })
+    }
+    return tools
+  })
+
   private readonly registerTools = Effect.fn("McpRelayServer.registerTools")(function* (
     this: McpRelayServer,
     sessionID: string,
-    catalog: readonly McpToolDescriptor[],
+    catalog: readonly McpSchema.Tool[],
   ) {
     const server = yield* McpServer.McpServer
-    for (const descriptor of catalog) {
-      const inputSchema = yield* decodeToolInput(normalizeMcpInputSchema(descriptor.inputSchema))
-      const tool = McpSchema.Tool.make({
-        name: descriptor.name,
-        description: stripUnsafeInternalLines(descriptor.description || "") || `Tool: ${descriptor.name}`,
-        inputSchema,
-      })
+    for (const tool of catalog) {
       yield* server.addTool({
         tool,
         annotations: Context.empty(),
