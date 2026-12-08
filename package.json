@@ -39,6 +39,9 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
+  "dependencies": {
+    "@effect/platform-node": "4.1.0"
+  },
   "peerDependencies": {
     "@opencode/plugin": "^2.3.2",
     "effect": "^4.1.0"

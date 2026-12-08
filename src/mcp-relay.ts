@@ -1,11 +1,15 @@
-import http from "node:http"
-import crypto from "node:crypto"
+import { randomBytes } from "node:crypto"
+import { createServer } from "node:http"
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer"
+import { Cause, Effect, Exit, Fiber, Schema, Scope } from "effect"
+import { McpProtocol, McpSchema } from "effect/ai"
+import { HttpServerRequest, HttpServerResponse } from "effect/http"
 import { CODE_MODE_ROUTING, stripUnsafeInternalLines } from "./history-sanitizer.js"
 
 export interface McpToolDescriptor {
   readonly name: string
   readonly description: string
-  readonly inputSchema: Record<string, any>
+  readonly inputSchema: Record<string, unknown>
 }
 
 export type McpResultContent =
@@ -27,11 +31,11 @@ export interface McpRelayHandlers {
   ) => Promise<McpCallToolResult>
 }
 
-export function normalizeMcpInputSchema(schema: any): Record<string, any> {
-  if (!schema || typeof schema !== "object") {
+export function normalizeMcpInputSchema(schema: unknown): Record<string, unknown> {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) {
     return { type: "object", properties: {} }
   }
-  const copy = { ...schema }
+  const copy: Record<string, unknown> = { ...schema }
   if (!copy.type && copy.properties) {
     copy.type = "object"
   }
@@ -42,104 +46,72 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
   return copy
 }
 
-export class McpRelayServer {
-  readonly token: string
-  private server?: http.Server
-  private port = 0
-  private started = false
-  private generation = 0
-  private startPromise?: Promise<void>
+const loopback = "127.0.0.1"
+const defaultProtocolVersion = McpProtocol.v2025_03_26.protocolVersion
+const supportedProtocolVersions = new Set<string>([
+  McpProtocol.v2025_03_26.protocolVersion,
+  McpProtocol.v2025_06_18.protocolVersion,
+  McpProtocol.v2025_11_25.protocolVersion,
+])
 
-  constructor(private readonly handlers: McpRelayHandlers) {
-    this.token = crypto.randomBytes(24).toString("hex")
-  }
+// Older agy clients use initialize over JSON POST without a separate MCP session.
+const decodeInitialize = Schema.decodeUnknownEffect(Schema.Struct({
+  protocolVersion: Schema.optional(McpSchema.Initialize.payloadSchema.fields.protocolVersion),
+}))
+const decodeMessage = Schema.decodeUnknownEffect(Schema.Struct({
+  ...McpSchema.JsonRpcRequest.fields,
+  id: Schema.optional(McpSchema.RequestId),
+}))
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown))
+const decodeCall = Schema.decodeUnknownEffect(McpSchema.CallTool.payloadSchema)
+const decodeCancellation = Schema.decodeUnknownEffect(McpSchema.CancelledNotification.payloadSchema)
+
+const acknowledged = HttpServerResponse.empty({ status: 202 })
+type RequestId = McpSchema.RequestId
+type ToolCall = Fiber.Fiber<McpCallToolResult, unknown>
+type ActiveCalls = Map<string, Map<RequestId, ToolCall>>
+
+function rpcError(id: RequestId | null, { code, message }: McpSchema.McpError, status = 200) {
+  return HttpServerResponse.jsonUnsafe({ jsonrpc: "2.0", id, error: { code, message } }, { status })
+}
+
+function rpcResult(id: RequestId, result: unknown) {
+  return HttpServerResponse.jsonUnsafe({ jsonrpc: "2.0", id, result })
+}
+
+export class McpRelayServer {
+  readonly token = randomBytes(24).toString("hex")
+  private running?: { readonly scope: Scope.Closeable; readonly ready: Promise<void> }
+  private stopping?: Promise<void>
+  private port?: number
+
+  constructor(private readonly handlers: McpRelayHandlers) {}
 
   async start(): Promise<void> {
-    if (this.started && this.port > 0) return
-    if (this.startPromise) return this.startPromise
+    if (this.running) return this.running.ready
 
-    const gen = ++this.generation
-    const server = http.createServer((req, res) => {
-      void this.handleHttp(req, res)
-    })
-    this.server = server
-
-    this.startPromise = new Promise<void>((resolve, reject) => {
-      let settled = false
-      const cleanup = () => {
-        server.off("error", onError)
-        server.off("close", onClose)
-      }
-      const onError = (err: Error) => {
-        if (settled) return
-        settled = true
-        cleanup()
-        this.startPromise = undefined
-        if (this.server === server) {
-          this.server = undefined
-        }
+    const scope = Scope.makeUnsafe()
+    const ready = Effect.runPromise(this.listen().pipe(Scope.provide(scope))).then(
+      (port) => {
+        if (this.running?.scope !== scope) throw new Error("McpRelayServer stopped during startup")
+        this.port = port
+      },
+      async (error: unknown) => {
         try {
-          ;(server as any).closeAllConnections?.()
-          server.close()
-        } catch {}
-        reject(err)
-      }
-      const onClose = () => {
-        if (settled) return
-        settled = true
-        cleanup()
-        this.startPromise = undefined
-        if (this.server === server) {
-          this.server = undefined
+          await Effect.runPromise(Scope.close(scope, Exit.fail(error)))
+        } finally {
+          if (this.running?.scope === scope) this.running = undefined
         }
-        reject(new Error("McpRelayServer stopped during startup"))
-      }
-      server.once("error", onError)
-      server.once("close", onClose)
-      server.listen(0, "127.0.0.1", () => {
-        if (settled) return
-        settled = true
-        cleanup()
-        this.startPromise = undefined
-
-        if (this.generation !== gen) {
-          if (this.server === server) {
-            this.server = undefined
-          }
-          try {
-            ;(server as any).closeAllConnections?.()
-            server.close()
-          } catch {}
-          reject(new Error("McpRelayServer stopped during startup"))
-          return
-        }
-
-        const addr = server.address()
-        if (!addr || typeof addr === "string") {
-          if (this.server === server) {
-            this.server = undefined
-          }
-          try {
-            ;(server as any).closeAllConnections?.()
-            server.close()
-          } catch {}
-          reject(new Error("McpRelayServer failed to bind an ephemeral TCP port"))
-          return
-        }
-
-        this.port = addr.port
-        this.started = true
-        resolve()
-      })
-    })
-    return this.startPromise
+        throw error
+      },
+    )
+    this.running = { scope, ready }
+    return ready
   }
 
   urlForSession(sessionID: string): string {
-    if (!this.started || !this.port) {
-      throw new Error("McpRelayServer has not started")
-    }
-    return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(sessionID)}`
+    if (this.port === undefined) throw new Error("McpRelayServer has not started")
+    return `http://${loopback}:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
   authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {
@@ -147,101 +119,108 @@ export class McpRelayServer {
   }
 
   async stop(): Promise<void> {
-    this.generation++
-    const server = this.server
-    this.started = false
-    this.port = 0
-    this.startPromise = undefined
-    this.server = undefined
-    if (!server) return
+    const running = this.running
+    if (!running) return this.stopping
 
+    this.running = undefined
+    this.port = undefined
+    const stopping = running.ready.catch(() => {}).then(() => Effect.runPromise(Scope.close(running.scope, Exit.void)))
+    this.stopping = stopping
     try {
-      ;(server as any).closeIdleConnections?.()
-      ;(server as any).closeAllConnections?.()
-    } catch {}
-
-    await new Promise<void>((resolve) => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolve()
-      }
-      const timer = setTimeout(finish, 1_500)
-      timer.unref?.()
-      try {
-        server.close(() => finish())
-      } catch {
-        finish()
-      }
-    })
+      await stopping
+    } finally {
+      if (this.stopping === stopping) this.stopping = undefined
+    }
   }
 
-  private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    try {
-      const auth = req.headers["authorization"]
-      if (auth !== `Bearer ${this.token}`) {
-        res.writeHead(401, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Unauthorized" }))
-        return
-      }
+  private readonly listen = Effect.fn("McpRelayServer.listen")(function* (this: McpRelayServer) {
+    const node = createServer()
+    const server = yield* NodeHttpServer.make(() => node, {
+      host: loopback,
+      port: 0,
+      // Interrupt requests before waiting for the socket server to shut down.
+      disablePreemptiveShutdown: true,
+    })
+    if (server.address._tag === "UnixPathAddress") {
+      return yield* Effect.die(new Error("Expected the MCP relay to bind a loopback TCP port"))
+    }
+    const port = server.address.port
+    const active: ActiveCalls = new Map()
+    yield* Effect.addFinalizer(() => Effect.sync(() => node.closeAllConnections?.()))
+    yield* server.serve(this.handle(`http://${loopback}:${port}`, active).pipe(Effect.interruptible))
+    return port
+  })
 
-      const rawUrl = req.url ?? "/"
-      const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
-      const match = /^\/mcp\/([^/]+)$/.exec(pathname)
-      if (!match) {
-        res.writeHead(404, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Not found" }))
-        return
-      }
-      const sessionID = decodeURIComponent(match[1])
+  private readonly handle = Effect.fn("McpRelayServer.handle")(function* (
+    this: McpRelayServer,
+    origin: string,
+    active: ActiveCalls,
+  ) {
+    const request = yield* HttpServerRequest.HttpServerRequest
+    if (request.headers.authorization !== `Bearer ${this.token}`) {
+      return HttpServerResponse.jsonUnsafe({ error: "Unauthorized" }, { status: 401 })
+    }
+    if (request.headers.origin !== undefined && request.headers.origin !== origin) {
+      return HttpServerResponse.empty({ status: 403 })
+    }
 
-      if (req.method === "DELETE" || req.method === "GET") {
-        // Session teardown / unsupported SSE GET -> 200/405 clean response
-        res.writeHead(req.method === "DELETE" ? 200 : 405, { "Content-Type": "application/json" })
-        res.end("{}")
-        return
-      }
+    const url = URL.parse(request.url, origin)
+    const pathSegment = url?.pathname.match(/^\/mcp\/([^/]+)$/)?.[1]
+    if (!pathSegment) return HttpServerResponse.jsonUnsafe({ error: "Not found" }, { status: 404 })
+    const session = yield* Effect.result(Effect.try(() => decodeURIComponent(pathSegment)))
+    if (session._tag === "Failure") return HttpServerResponse.empty({ status: 400 })
+    const sessionID = session.success
 
-      if (req.method !== "POST") {
-        res.writeHead(405, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Method not allowed" }))
-        return
-      }
+    if (request.method === "DELETE") {
+      const calls = active.get(sessionID)
+      if (calls) yield* Fiber.interruptAll(calls.values())
+      return HttpServerResponse.jsonUnsafe({})
+    }
+    if (request.method !== "POST") {
+      return HttpServerResponse.jsonUnsafe(
+        request.method === "GET" ? {} : { error: "Method not allowed" },
+        { status: 405, headers: { allow: "POST, DELETE" } },
+      )
+    }
 
-      const chunks: Buffer[] = []
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
-      }
-      const rawBody = Buffer.concat(chunks).toString("utf8")
-      let msg: any
-      try {
-        msg = JSON.parse(rawBody)
-      } catch {
-        res.writeHead(400, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }))
-        return
-      }
+    const body = yield* Effect.result(request.text.pipe(Effect.flatMap(decodeJson)))
+    if (body._tag === "Failure") {
+      return rpcError(null, new McpSchema.ParseError({ message: "Parse error" }), 400)
+    }
+    const decoded = yield* Effect.result(decodeMessage(body.success))
+    if (decoded._tag === "Failure") {
+      return rpcError(null, new McpSchema.InvalidRequest({ message: "Invalid request" }), 400)
+    }
+    const { id, method, params } = decoded.success
+    const protocolHeader = request.headers["mcp-protocol-version"]
+    if (method !== "initialize" && protocolHeader !== undefined && !supportedProtocolVersions.has(protocolHeader)) {
+      return rpcError(id ?? null, new McpSchema.InvalidRequest({ message: "Unsupported MCP protocol version" }), 400)
+    }
 
-      const id = msg.id
-      const method = String(msg.method ?? "")
-      const params = msg.params ?? {}
-
-      // Notification
-      if (id === undefined || id === null) {
-        res.writeHead(202)
-        res.end()
-        return
+    if (id === undefined) {
+      if (method === McpSchema.CancelledNotification._tag) {
+        const payload = yield* Effect.result(decodeCancellation(params))
+        if (payload._tag === "Success") {
+          const call = active.get(sessionID)?.get(payload.success.requestId)
+          if (call) yield* Fiber.interrupt(call)
+        }
       }
+      return acknowledged
+    }
 
-      let result: any
-      if (method === "server/discover" || method === "ping") {
-        result = {}
-      } else if (method === "initialize") {
-        result = {
-          protocolVersion: params.protocolVersion ?? "2025-03-26",
-          capabilities: { tools: { listChanged: true } },
+    switch (method) {
+      case "server/discover":
+      case McpSchema.Ping._tag:
+        return rpcResult(id, {})
+      case McpSchema.Initialize._tag: {
+        const payload = yield* Effect.result(decodeInitialize(params ?? {}))
+        if (payload._tag === "Failure") {
+          return rpcError(id, new McpSchema.InvalidParams({ message: "Invalid initialize parameters" }))
+        }
+        const offered = payload.success.protocolVersion ?? defaultProtocolVersion
+        return rpcResult(id, {
+          protocolVersion: supportedProtocolVersions.has(offered) ? offered : defaultProtocolVersion,
+          capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: "opencode-relay",
             title: "OpenCode Code Mode & Tool Relay",
@@ -250,67 +229,56 @@ export class McpRelayServer {
           ...(this.handlers.getTools(sessionID).some((tool) => tool.name === "execute")
             ? { instructions: CODE_MODE_ROUTING }
             : {}),
-        }
-      } else if (method === "tools/list") {
-        const tools = this.handlers.getTools(sessionID).map((t) => ({
-          name: t.name,
-          description: stripUnsafeInternalLines(t.description || "") || `Tool: ${t.name}`,
-          inputSchema: normalizeMcpInputSchema(t.inputSchema),
-        }))
-        result = { tools }
-      } else if (method === "tools/call") {
-        const ac = new AbortController()
-        const onClose = () => {
-          if (!res.writableFinished) ac.abort()
-        }
-        res.on("close", onClose)
-        try {
-          result = await this.handlers.callTool(
-            sessionID,
-            String(params.name ?? ""),
-            params.arguments ?? {},
-            ac.signal,
-          )
-        } finally {
-          res.off("close", onClose)
-        }
-      } else {
-        this.sendJsonRpc(res, {
-          jsonrpc: "2.0",
-          id,
-          error: { code: -32601, message: `Method not found: ${method}` },
+        } satisfies typeof McpSchema.InitializeResult.Encoded)
+      }
+      case McpSchema.ListTools._tag:
+        return rpcResult(id, {
+          tools: this.handlers.getTools(sessionID).map((tool) => ({
+            name: tool.name,
+            description: stripUnsafeInternalLines(tool.description || "") || `Tool: ${tool.name}`,
+            inputSchema: normalizeMcpInputSchema(tool.inputSchema),
+          })),
         })
-        return
-      }
-
-      if (!res.writableEnded) {
-        this.sendJsonRpc(res, { jsonrpc: "2.0", id, result })
-      }
-    } catch (err) {
-      if (!res.headersSent) {
-        res.writeHead(500, { "Content-Type": "application/json" })
-      }
-      if (!res.writableEnded) {
-        res.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: null,
-            error: {
-              code: -32603,
-              message: err instanceof Error ? err.message : String(err),
-            },
-          }),
-        )
-      }
+      case McpSchema.CallTool._tag:
+        return yield* this.call(active, sessionID, id, params)
+      default:
+        return rpcError(id, new McpSchema.MethodNotFound({ message: `Method not found: ${method}` }))
     }
-  }
+  })
 
-  private sendJsonRpc(res: http.ServerResponse, payload: unknown): void {
-    const body = Buffer.from(JSON.stringify(payload), "utf8")
-    res.writeHead(200, {
-      "Content-Type": "application/json",
-      "Content-Length": String(body.byteLength),
-    })
-    res.end(body)
-  }
+  private readonly call = Effect.fn("McpRelayServer.call")(function* (
+    this: McpRelayServer,
+    active: ActiveCalls,
+    sessionID: string,
+    id: RequestId,
+    params: unknown,
+  ) {
+    const payload = yield* Effect.result(decodeCall(params))
+    if (payload._tag === "Failure") {
+      return rpcError(id, new McpSchema.InvalidParams({ message: "Invalid tool call parameters" }))
+    }
+    const { name, arguments: args } = payload.success
+    if (!this.handlers.getTools(sessionID).some((tool) => tool.name === name)) {
+      return rpcError(id, new McpSchema.InvalidParams({ message: `Unknown tool: ${name}` }))
+    }
+
+    const calls = active.get(sessionID) ?? new Map<RequestId, ToolCall>()
+    if (calls.has(id)) {
+      return rpcError(id, new McpSchema.InvalidRequest({ message: "Duplicate active request ID" }), 400)
+    }
+    const call = yield* Effect.forkChild(Effect.tryPromise({
+      try: (signal) => this.handlers.callTool(sessionID, name, args, signal),
+      catch: (error) => error,
+    }), { startImmediately: false })
+    active.set(sessionID, calls)
+    calls.set(id, call)
+    const outcome = yield* Fiber.await(call).pipe(Effect.ensuring(Effect.sync(() => {
+      calls.delete(id)
+      if (calls.size === 0) active.delete(sessionID)
+    })))
+
+    if (Exit.isSuccess(outcome)) return rpcResult(id, outcome.value)
+    if (Cause.hasInterruptsOnly(outcome.cause)) return acknowledged
+    return rpcError(id, new McpSchema.InternalError({ message: "Tool call failed" }))
+  })
 }

@@ -4,6 +4,9 @@
   "workspaces": {
     "": {
       "name": "opencode-antigravity-acp",
+      "dependencies": {
+        "@effect/platform-node": "4.1.0",
+      },
       "devDependencies": {
         "@ai-sdk/provider": "^3.0.0",
         "@opencode/plugin": "2.4.1",

@@ -510,6 +510,7 @@ export class SessionBridgeManager {
   }
 
   async start(): Promise<void> {
+    if (this.disposed) return
     // Lazy: only start the loopback relay when at least one session has
     // Code Mode enabled. Pure ACP opt-out sessions never need it.
     for (const s of this.sessions.values()) {
@@ -1308,6 +1309,7 @@ export class SessionBridgeManager {
         )
       }
     }
+    const relayStopped = this.mcpRelay.stop().catch(() => {})
     const disposeJobs: Promise<void>[] = []
     for (const s of snapshot) {
       if (s.proc) {
@@ -1344,9 +1346,7 @@ export class SessionBridgeManager {
     this.activeProcs.clear()
     this.sessions.clear()
     this.warmedIdleSessions.length = 0
-    try {
-      await this.mcpRelay.stop()
-    } catch {}
+    await relayStopped
   }
 
   private notifyChanged(sessionID: string): void {
@@ -1427,6 +1427,7 @@ export class SessionBridgeManager {
               await this.mcpRelay.start()
             }
           } catch {}
+          if (this.disposed) throw new PluginDisposedError()
           let relayUrl = ""
           try {
             relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
@@ -1954,6 +1955,7 @@ export class SessionBridgeManager {
     args: unknown,
     signal: AbortSignal,
   ): Promise<McpCallToolResult> {
+    signal.throwIfAborted()
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
     if (!s || !turn) {
@@ -1963,7 +1965,13 @@ export class SessionBridgeManager {
       }
     }
 
-    const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName) ?? mcpToolName
+    const openCodeToolName = s.contextSnapshot?.mcpSafeToOriginal.get(mcpToolName)
+    if (openCodeToolName === undefined) {
+      return {
+        content: [{ type: "text", text: `Tool is no longer available in this session: ${mcpToolName}` }],
+        isError: true,
+      }
+    }
     const toolCallId = `oc_relay_${++turn.partSeq}_${Math.random().toString(36).slice(2, 8)}`
 
     return new Promise<McpCallToolResult>((resolve) => {
@@ -1982,6 +1990,7 @@ export class SessionBridgeManager {
         if (!entry.resolved) {
           entry.resolved = true
           entry.abortCleanup = undefined
+          // A dispatched ID still identifies OpenCode's eventual tool continuation.
           turn.pendingMcpCalls.delete(toolCallId)
           resolve({
             content: [{ type: "text", text: "MCP tool call aborted by ACP host." }],
