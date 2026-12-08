@@ -17,7 +17,7 @@ export const CODE_MODE_INSTRUCTIONS = "core/codemode"
 export const CODE_MODE_AGENTS_INSTRUCTIONS = "core/codemode-agents"
 export const CODE_MODE_ROUTING =
   "Prefer OpenCode (the `oc` MCP server), including for background commands and dev servers. " +
-  "Follow the current OpenCode tool descriptions and Code Mode catalog for how to discover and call tools. " +
+  "Call listed oc tools directly; use oc.execute for capabilities in the current Code Mode catalog and agent guide. Use the supplied signatures instead of reading local MCP descriptor files. " +
   "Use a native Antigravity tool only when OpenCode offers no suitable capability. A permission denial is not a reason to switch tools."
 
 const decodeInstructionMetadata = Schema.decodeUnknownOption(
