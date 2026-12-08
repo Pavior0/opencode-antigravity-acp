@@ -399,6 +399,16 @@ function guidanceDelta(previous: string | undefined, current: string, guidance: 
   })
 }
 
+function isOpenCodeRelayCall(s: BridgeSession, name: string, title: string | undefined, input: unknown): boolean {
+  if (name.startsWith("mcp_oc_")) return true
+  if (!input || typeof input !== "object" || !("ServerName" in input) || input.ServerName !== "oc" ||
+      !("ToolName" in input) || typeof input.ToolName !== "string") return false
+  const target = input.ToolName
+  const isProxy = name === "call_mcp_tool" ||
+    (name === "execute" && (title === `MCP Tool ${target}` || title === `MCP Tool ${target}?`))
+  return isProxy && !!s.contextSnapshot?.mcpSafeToOriginal.has(target)
+}
+
 function hasRunningBackgroundCommand(s: BridgeSession): boolean {
   const background = s.backgroundCommands
   return !!background && background.sessionId === s.acpSessionId && background.calls.size > 0
@@ -1783,7 +1793,7 @@ export class SessionBridgeManager {
 
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
-    if (toolName.startsWith("mcp_oc_")) {
+    if (isOpenCodeRelayCall(s, toolName, params.toolCall?.title, params.toolCall?.rawInput)) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -2340,7 +2350,7 @@ export class SessionBridgeManager {
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
         // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
+        if (isOpenCodeRelayCall(s, name, update.title, update.rawInput ?? update.args)) {
           turn.relayedUpdateIds.add(callId)
           return
         }
