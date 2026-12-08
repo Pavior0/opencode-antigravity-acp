@@ -40,7 +40,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@effect/platform-node": "4.1.0"
+    "@effect/platform-bun": "4.1.0"
   },
   "peerDependencies": {
     "@opencode/plugin": "^2.3.2",
