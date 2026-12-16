@@ -52,6 +52,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
 }
 
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
     const text = msg.content
@@ -60,10 +61,11 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
       .join(" ")
       .replace(/\s+/g, " ")
       .trim()
-    if (!text) continue
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
-  return undefined
+  // An image- or file-only first message still gets a local title instead of an ACP turn.
+  return hasNonTextUserPart ? "Attachment" : undefined
 }
 
 export default Plugin.define({
@@ -192,6 +194,21 @@ export default Plugin.define({
           }
         }),
       )
+
+      // Compaction, generate and title requests do not run `context`: the host hands their message list to
+      // their own hook. Without this, an ACP-hosted tool call stays a tool call in the history sent to another
+      // provider, which Anthropic Messages and OpenAI Chat can reject. The ACP model's own turns are sanitized by
+      // the `context` hook above, so this does nothing for it.
+      const sanitizeOtherModels = (input: {
+        readonly model: { readonly providerID: string }
+        messages: unknown[]
+      }) =>
+        Effect.sync(() => {
+          if (input.model.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages as any[])
+        })
+      yield* ctx.session.hook("compaction", sanitizeOtherModels)
+      yield* ctx.session.hook("generate", sanitizeOtherModels)
+      yield* ctx.session.hook("title", sanitizeOtherModels)
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
