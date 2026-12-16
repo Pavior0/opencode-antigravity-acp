@@ -2996,107 +2996,92 @@ describe("Token/context window usage reporting", () => {
     return { bridge, getOnUpdate: () => onUpdateRef }
   }
 
-  test("a) session/prompt usage wins over usage_update (used:0 and used=input+output)", async () => {
-    const fullUsage = {
-      inputTokens: 1000,
-      outputTokens: 200,
-      cachedReadTokens: 300,
-      cachedWriteTokens: 100,
-      thoughtTokens: 50,
-      totalTokens: 1200,
-    }
-    for (const used of [0, 1200]) {
-      const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
-        onUpdate?.(sid, { sessionUpdate: "usage_update", used })
-        return { stopReason: "end_turn", usage: { ...fullUsage } }
-      })
-      const lm = bridge.createLanguageModel("gemini-4-neon")
-      const res = await lm.doStream({
-        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": `ses-usage-a-${used}` },
-      } as any)
-      const parts = await readAllParts(res.stream)
-      const finish = parts.find((p) => p.type === "finish")
-      expect(finish).toBeDefined()
-      expect(finish.usage.inputTokens.total).toBe(1000)
-      expect(finish.usage.outputTokens.total).toBe(200)
-      expect(finish.usage.outputTokens.text).toBe(150)
-      expect(finish.usage.outputTokens.reasoning).toBe(50)
-      expect(finish.usage.inputTokens.cacheRead).toBe(300)
-      expect(finish.usage.inputTokens.cacheWrite).toBe(100)
-      expect(finish.usage.inputTokens.noCache).toBe(600)
-      await bridge.disposeAll()
-    }
+  const fullUsage = {
+    inputTokens: 1000,
+    outputTokens: 200,
+    cachedReadTokens: 300,
+    cachedWriteTokens: 100,
+    thoughtTokens: 50,
+    totalTokens: 1200,
+  }
+  const snakeUsage = {
+    input_tokens: 1000,
+    output_tokens: 200,
+    cached_read_tokens: 300,
+    cached_write_tokens: 100,
+    thought_tokens: 50,
+    total_tokens: 1200,
+  }
 
-    // snake_case variant
-    const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
-      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 0 })
-      return {
-        stopReason: "end_turn",
-        usage: {
-          input_tokens: 1000,
-          output_tokens: 200,
-          cached_read_tokens: 300,
-          cached_write_tokens: 100,
-          thought_tokens: 50,
-          total_tokens: 1200,
-        },
+  test.each([0, 1200, 4567])("keeps billed usage separate from context occupancy (used: %i)", async (used) => {
+    for (const usage of [fullUsage, snakeUsage]) {
+      const { bridge } = makeUsageBridge((onUpdate) => async (sid) => {
+        onUpdate(sid, { sessionUpdate: "usage_update", used, size: 16_384 })
+        return { stopReason: "end_turn", usage: { ...usage } }
+      })
+      try {
+        const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": `ses-usage-${used}` },
+        })
+        expect(result.usage.inputTokens.total).toBe(used || undefined)
+        expect(result.usage.inputTokens.cacheRead).toBeUndefined()
+        expect(result.usage.inputTokens.cacheWrite).toBeUndefined()
+        expect(result.usage.outputTokens.total).toBeUndefined()
+        expect(result.providerMetadata?.[ACP_PROVIDER_ID]).toMatchObject({
+          billedUsage: usage,
+          usageStatus: "complete",
+        })
+      } finally {
+        await bridge.disposeAll()
       }
+    }
+  })
+
+  test("compaction reports prompt usage including separate cache reads and reasoning", async () => {
+    for (const usage of [fullUsage, snakeUsage]) {
+      const { bridge } = makeUsageBridge(() => async () => ({ stopReason: "end_turn", usage }))
+      try {
+        const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+          prompt: [{ role: "user", content: [{ type: "text", text: "summarize" }] }],
+          headers: { "x-opencode-request-kind": "compaction" },
+        })
+        expect(result.usage.inputTokens).toEqual({ total: 1300, noCache: 900, cacheRead: 300, cacheWrite: 100 })
+        expect(result.usage.outputTokens).toEqual({ total: 200, text: 150, reasoning: 50 })
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+  })
+
+  test.each([
+    { used: 4567, size: 16_384, expected: 4567 },
+    { used: 0, size: 16_384, expected: undefined },
+    { used: 4567, size: undefined, expected: undefined },
+    { used: 4567, size: 4096, expected: undefined },
+  ])("only reports valid occupancy without billing: %o", async ({ used, size, expected }) => {
+    const { bridge } = makeUsageBridge((onUpdate) => async (sid) => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used, size })
+      return { stopReason: "end_turn" }
     })
-    const lm = bridge.createLanguageModel("gemini-4-neon")
-    const res = await lm.doStream({
-      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      headers: { "x-opencode-session-id": "ses-usage-a-snake" },
-    } as any)
-    const parts = await readAllParts(res.stream)
-    const finish = parts.find((p) => p.type === "finish")
-    expect(finish.usage.inputTokens.total).toBe(1000)
-    expect(finish.usage.outputTokens.text).toBe(150)
-    expect(finish.usage.inputTokens.noCache).toBe(600)
-    await bridge.disposeAll()
-  })
-
-  test("b) usage_update used as fallback when prompt omits usage; used:0 ignored", async () => {
-    // Fallback: used > 0
-    {
-      const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
-        onUpdate?.(sid, { sessionUpdate: "usage_update", used: 4567 })
-        return { stopReason: "end_turn" }
-      })
-      const lm = bridge.createLanguageModel("gemini-4-neon")
-      const res = await lm.doStream({
+    try {
+      const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-b-fallback" },
-      } as any)
-      const parts = await readAllParts(res.stream)
-      const finish = parts.find((p) => p.type === "finish")
-      expect(finish.usage.inputTokens.total).toBe(4567)
-      await bridge.disposeAll()
-    }
-    // Ignored: used = 0
-    {
-      const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
-        onUpdate?.(sid, { sessionUpdate: "usage_update", used: 0 })
-        return { stopReason: "end_turn" }
       })
-      const lm = bridge.createLanguageModel("gemini-4-neon")
-      const res = await lm.doStream({
-        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-        headers: { "x-opencode-session-id": "ses-usage-b-zero" },
-      } as any)
-      const parts = await readAllParts(res.stream)
-      const finish = parts.find((p) => p.type === "finish")
-      expect(finish.usage.inputTokens.total).toBeUndefined()
+      expect(result.usage.inputTokens.total).toBe(expected)
+      expect(result.providerMetadata?.[ACP_PROVIDER_ID]?.usageStatus).toBe("unavailable")
+      expect(result.providerMetadata?.[ACP_PROVIDER_ID]?.billedUsage).toBeUndefined()
+    } finally {
       await bridge.disposeAll()
     }
   })
 
-  test("c) lastContextUsed cleared at start of new turn (no bleed into turn 2)", async () => {
+  test("context occupancy does not bleed into the next turn", async () => {
     let calls = 0
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
       calls++
       if (calls === 1) {
-        onUpdate?.(sid, { sessionUpdate: "usage_update", used: 9999 })
+        onUpdate?.(sid, { sessionUpdate: "usage_update", used: 9999, size: 16_384 })
         return { stopReason: "end_turn" }
       }
       return { stopReason: "end_turn" }
@@ -3119,9 +3104,9 @@ describe("Token/context window usage reporting", () => {
     await bridge.disposeAll()
   })
 
-  test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
+  test("a quota error preserves the current context without inventing billed usage", async () => {
     const { bridge } = makeUsageBridge((onUpdate) => async (sid: string) => {
-      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777 })
+      onUpdate?.(sid, { sessionUpdate: "usage_update", used: 7777, size: 16_384 })
       throw new Error("API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Individual quota reached")
     })
     const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -3133,6 +3118,8 @@ describe("Token/context window usage reporting", () => {
     const finish = parts.find((p) => p.type === "finish")
     expect(finish?.finishReason?.raw).toBe("quota_cooldown")
     expect(finish?.usage.inputTokens.total).toBe(7777)
+    expect(finish.providerMetadata[ACP_PROVIDER_ID].usageStatus).toBe("unavailable")
+    expect(finish.providerMetadata[ACP_PROVIDER_ID].billedUsage).toBeUndefined()
     await bridge.disposeAll()
   })
 })
