@@ -466,12 +466,24 @@ function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
 }
 
 async function selectModel(proc: AcpProcess, sessionId: string, target: ReturnType<typeof resolveAcpModelTarget>) {
-  try {
-    await proc.setModel(sessionId, target.acpModelId)
-  } catch (error) {
-    if (error instanceof Error && API_ERROR_ABORT_PATTERN.test(error.message)) throw error
-    await proc.setConfigOption(sessionId, "model", target.baseModelId)
-    if (target.thoughtLevel) await proc.setConfigOption(sessionId, "thought_level", target.thoughtLevel)
+  let fallback = !proc.setModel
+  if (!fallback) {
+    try {
+      await proc.setModel(sessionId, target.acpModelId)
+    } catch (error) {
+      const code = (error as { acpCode?: number }).acpCode
+      if (code !== -32601 && code !== -32602) throw error
+      fallback = true
+    }
+  }
+  if (fallback) await proc.setConfigOption(sessionId, "model", target.baseModelId)
+  if (!target.thoughtLevel || (!fallback && !proc.hasThoughtLevel)) return
+  const result = await proc.setConfigOption(sessionId, "thought_level", target.thoughtLevel)
+  const options: { id: string; currentValue: string }[] = result?.configOptions ?? []
+  const model = options.find(o => o.id === "model")?.currentValue
+  const level = options.find(o => o.id === "thought_level")?.currentValue
+  if ((proc.hasThoughtLevel && !level) || (level && level !== target.thoughtLevel) || (model && model !== target.baseModelId && model !== target.acpModelId)) {
+    throw new Error(`agy selected ${model}/${level} instead of ${target.acpModelId}. Refresh models with /agy-reload.`)
   }
 }
 
@@ -3030,7 +3042,8 @@ export class SessionBridgeManager {
                 bridge.tripCircuitBreaker(error.message, isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID))
                 throw error
               }
-              // Older ACP agents expose neither model selection API.
+              s.lastModelId = undefined
+              throw error
             }
             s.lastModelId = target.acpModelId
           }

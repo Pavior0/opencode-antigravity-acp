@@ -12,6 +12,7 @@ import {
   discoverAcpModels,
   hasLiveModelCatalog,
   resolveAcpAuthMethod,
+  resolveAcpModelTarget,
   resolveAgyBinary,
   type AcpDiscoveredModel,
   type AcpSessionUpdate,
@@ -687,6 +688,39 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
 })
 
 describe("Model catalog & family visibility", () => {
+  test("does not prompt when agy rejects a requested effort or reports a different one", async () => {
+    let prompts = 0
+    let selections = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => ({
+        initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "effort" }), hasThoughtLevel: true,
+        setMode: async () => {}, setModel: async () => {},
+        setConfigOption: async () => {
+          if (++selections === 1) throw new Error("selection failed")
+          return { configOptions: [{ id: "thought_level", currentValue: "high" }] }
+        },
+        prompt: async () => { prompts++; return { stopReason: "end_turn" } },
+        dispose: async () => {},
+      } as any),
+    })
+    try {
+      const send = () => bridge.createLanguageModel("gemini-4-hydrogen").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "effort", "x-opencode-variant": "low" },
+      })
+      await expect(send()).rejects.toThrow("selection failed")
+      await expect(send()).rejects.toThrow("agy selected")
+      expect(prompts).toBe(0)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("rejects an unavailable variant instead of quietly using the default effort", () => {
+    expect(() => resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-hydrogen", "invalid")).toThrow("Unsupported reasoning effort")
+  })
+
   test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
     expect(FALLBACK_MODELS).toHaveLength(9)
     const families = new Set<string>()

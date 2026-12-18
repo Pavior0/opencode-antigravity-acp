@@ -384,6 +384,7 @@ export function resolveAcpModelTarget(
         thoughtLevel: matched.thoughtLevel,
       }
     }
+    throw new Error(`Unsupported reasoning effort "${variant}" for ${baseModelId}. Refresh models with /agy-reload.`)
   }
   return {
     baseModelId: found.id,
