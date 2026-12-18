@@ -45,7 +45,7 @@ function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGenerati
     status: "active",
     enabled: true,
     limit: {
-      context: 1048576,
+      context: m.contextLimit ?? 1048576,
       output: 65536,
     },
   }))

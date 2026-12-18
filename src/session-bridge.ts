@@ -130,6 +130,10 @@ interface ActiveTurn {
   promptSettled: boolean
   abortedOnApiError?: boolean
   contextTokens?: number
+  contextSize?: number
+  stepUsage?: AcpPromptResult["usage"]
+  stepPending?: boolean
+  reportedUsage?: AcpPromptResult["usage"]
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -298,11 +302,12 @@ function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDi
   return models.map((m) => ({
     ...m,
     family: m.family || m.id,
+    contextLimit: m.contextLimit ?? sharedCatalog?.find(model => model.id === m.id)?.contextLimit,
   }))
 }
 
 function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
-  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
+  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants, m.contextLimit]))
 }
 
 function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
@@ -314,21 +319,12 @@ function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
   const rawCacheWrite = asNum(raw?.cachedWriteTokens) ?? asNum(raw?.cached_write_tokens)
   const rawReasoning = asNum(raw?.thoughtTokens) ?? asNum(raw?.thought_tokens)
   const reasoning = rawReasoning !== undefined && rawOutput !== undefined ? Math.min(rawReasoning, rawOutput) : rawReasoning
-  // agy 1.5 reports cache reads separately from inputTokens.
-  const inputTotal = rawInput === undefined ? undefined : rawInput + (rawCacheRead ?? 0)
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
+  const cacheRead = rawCacheRead
+  const cacheWrite = rawCacheWrite
+  const noCache = rawInput
+  const inputTotal = rawInput === undefined && cacheRead === undefined && cacheWrite === undefined
+    ? undefined : (rawInput ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
   const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
   const text =
     outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
   return {
@@ -346,14 +342,35 @@ function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
   }
 }
 
-// Rune uses the standard finish usage to size the context. ACP prompt usage sums
-// every model request in the turn; keep those counters in native metadata instead.
+function stepUsage(turn: ActiveTurn) {
+  const current = turn.stepUsage
+  if (!current || !turn.contextTokens || !turn.stepPending) return
+  const delta = (key: keyof NonNullable<AcpPromptResult["usage"]>) => {
+    const n = current[key]
+    const previous = turn.reportedUsage?.[key] ?? 0
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= previous ? n - previous : undefined
+  }
+  const usage = buildUsage({
+    inputTokens: delta("inputTokens"),
+    cachedReadTokens: delta("cachedReadTokens"),
+    cachedWriteTokens: delta("cachedWriteTokens"),
+    outputTokens: delta("outputTokens"),
+    thoughtTokens: delta("thoughtTokens"),
+  })
+  const input = usage.inputTokens.total
+  const output = usage.outputTokens.total
+  return input !== undefined && output !== undefined && input + output === turn.contextTokens ? usage : undefined
+}
+
 function turnUsage(turn: ActiveTurn) {
-  const usage = buildUsage({ inputTokens: turn.contextTokens })
-  const billing = turn.promptResult?.usage
+  const usage = stepUsage(turn) ?? buildUsage({ inputTokens: turn.contextTokens })
+  const billing = turn.promptResult?.usage ?? turn.stepUsage
   return {
     usage,
-    billing: billing ? { billedUsage: { ...billing } } : {},
+    billing: {
+      ...(billing && { billedUsage: { ...billing } }),
+      ...(turn.contextTokens && turn.contextSize && { context: { used: turn.contextTokens, size: turn.contextSize } }),
+    },
   }
 }
 
@@ -1328,7 +1345,7 @@ export class SessionBridgeManager {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
       usage,
-      providerMetadata: { [ACP_PROVIDER_ID]: { ...meta.providerMetadata[ACP_PROVIDER_ID], ...billing, usageStatus: turn.promptResult?.usage ? "partial" : "unavailable" } },
+      providerMetadata: { [ACP_PROVIDER_ID]: { ...meta.providerMetadata[ACP_PROVIDER_ID], ...billing, usageStatus: billing.billedUsage ? "partial" : "unavailable" } },
     })
     const ctrl = this.detachController(turn)
     try {
@@ -2178,9 +2195,13 @@ export class SessionBridgeManager {
     this.emitPart(turn, {
       type: "finish",
       finishReason,
-      usage: buildUsage(),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      usage: turn.stepPending ? turnUsage(turn).usage : buildUsage(),
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true,
+        ...(turn.stepPending && { context: { used: turn.contextTokens, size: turn.contextSize } }),
+      } },
     })
+    turn.reportedUsage = turn.stepUsage
+    turn.stepPending = false
     const ctrl = this.detachController(turn)
     try {
       ctrl?.close()
@@ -2354,9 +2375,20 @@ export class SessionBridgeManager {
 
     if (kind === "usage_update") {
       const { used, size } = update
+      const counters = update._meta?.antigravity?.turnUsage
       if (typeof used === "number" && Number.isSafeInteger(used) && used > 0 &&
           typeof size === "number" && Number.isSafeInteger(size) && used <= size) {
+        turn.stepUsage = counters && Object.values(counters).some(n => Number.isSafeInteger(n) && n > 0) ? counters : undefined
         turn.contextTokens = used
+        turn.contextSize = size
+        turn.stepPending = true
+        const model = this.catalog.find(m => m.id === s.lastModelId || m.variants.some(v => v.acpModelId === s.lastModelId))
+        if (model && (model.contextLimit ?? 1048576) !== size) {
+          this.catalog = this.catalog.map(m => m === model ? { ...m, contextLimit: size } : m)
+          sharedCatalog = this.catalog
+          void this.persistCatalog(this.catalog, Date.now())
+          this.onCatalogChanged?.()
+        }
       }
       return
     }
@@ -2626,7 +2658,7 @@ export class SessionBridgeManager {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
       usage,
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...billing, usageStatus: !turn.promptResult?.usage ? "unavailable" : stopReason === "cancelled" ? "partial" : "complete" } },
+      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true, ...billing, usageStatus: !billing.billedUsage ? "unavailable" : !turn.promptResult?.usage || stopReason === "cancelled" ? "partial" : "complete" } },
     })
 
     const ctrl = this.detachController(turn)

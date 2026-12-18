@@ -3036,7 +3036,7 @@ describe("Token/context window usage reporting", () => {
     cachedReadTokens: 300,
     cachedWriteTokens: 100,
     thoughtTokens: 50,
-    totalTokens: 1200,
+    totalTokens: 1600,
   }
   const snakeUsage = {
     input_tokens: 1000,
@@ -3044,7 +3044,7 @@ describe("Token/context window usage reporting", () => {
     cached_read_tokens: 300,
     cached_write_tokens: 100,
     thought_tokens: 50,
-    total_tokens: 1200,
+    total_tokens: 1600,
   }
 
   test.each([0, 1200, 4567])("keeps billed usage separate from context occupancy (used: %i)", async (used) => {
@@ -3072,6 +3072,58 @@ describe("Token/context window usage reporting", () => {
     }
   })
 
+  test("subtracts the previous tool step from cumulative usage and reports a partial bill", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      const update = (used: number, inputTokens: number, outputTokens: number) =>
+        onUpdate(sid, { sessionUpdate: "usage_update", used, size: 8192,
+          _meta: { antigravity: { turnUsage: { inputTokens, outputTokens } } } })
+      update(100, 90, 10)
+      await (bridge as any).handleIncomingMcpCall("usage-steps", "execute", {}, new AbortController().signal)
+      update(150, 220, 30)
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-steps" }
+      bridge.updateContextSnapshot("usage-steps", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+      const first = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const parts = await readAllParts(first.stream)
+      expect(parts.at(-1).usage.inputTokens.total).toBe(90)
+      const call = parts.find(p => p.type === "tool-call")
+      const result = await lm.doGenerate({ headers, prompt: [{ role: "tool", content: [{
+        type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output: { type: "text", value: "done" },
+      }] }] })
+      expect(result.usage.inputTokens.total).toBe(130)
+      expect(result.usage.outputTokens.total).toBe(20)
+      expect(result.providerMetadata?.[ACP_PROVIDER_ID]).toMatchObject({
+        context: { used: 150, size: 8192 }, billedUsage: { inputTokens: 220, outputTokens: 30 }, usageStatus: "partial",
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reports the current ACP window and per-step usage without charging earlier requests twice", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      const turnUsage = { inputTokens: 110, cachedReadTokens: 200, cachedWriteTokens: 30, outputTokens: 60, thoughtTokens: 10 }
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 400, size: 32_768, _meta: { antigravity: { turnUsage } } })
+      return { stopReason: "end_turn", usage: turnUsage }
+    })
+    try {
+      const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "usage-window" },
+      })
+      expect(result.usage.inputTokens).toEqual({ total: 340, noCache: 110, cacheRead: 200, cacheWrite: 30 })
+      expect(result.usage.outputTokens).toEqual({ total: 60, text: 50, reasoning: 10 })
+      expect(result.providerMetadata?.[ACP_PROVIDER_ID]?.context).toEqual({ used: 400, size: 32_768 })
+      expect(bridge.getModels().find(m => m.id === "gemini-4-neon")?.contextLimit).toBe(32_768)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("compaction reports prompt usage including separate cache reads and reasoning", async () => {
     for (const usage of [fullUsage, snakeUsage]) {
       const { bridge } = makeUsageBridge(() => async () => ({ stopReason: "end_turn", usage }))
@@ -3080,7 +3132,7 @@ describe("Token/context window usage reporting", () => {
           prompt: [{ role: "user", content: [{ type: "text", text: "summarize" }] }],
           headers: { "x-opencode-request-kind": "compaction" },
         })
-        expect(result.usage.inputTokens).toEqual({ total: 1300, noCache: 900, cacheRead: 300, cacheWrite: 100 })
+        expect(result.usage.inputTokens).toEqual({ total: 1400, noCache: 1000, cacheRead: 300, cacheWrite: 100 })
         expect(result.usage.outputTokens).toEqual({ total: 200, text: 150, reasoning: 50 })
       } finally {
         await bridge.disposeAll()

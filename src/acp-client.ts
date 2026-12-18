@@ -74,6 +74,7 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export interface AcpDiscoveredModel {
+  readonly contextLimit?: number
   readonly id: string
   readonly name: string
   readonly family?: string
@@ -145,6 +146,7 @@ export interface AcpSessionUpdate {
   readonly rawInput?: unknown
   readonly rawOutput?: unknown
   readonly locations?: unknown
+  readonly _meta?: { readonly antigravity?: { readonly turnUsage?: AcpPromptResult["usage"] } }
   readonly used?: number
   readonly size?: number
   readonly [key: string]: unknown
