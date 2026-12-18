@@ -1,3 +1,4 @@
+import { prepareAgent, type RestrictedAgent } from "./agy-plugin.js"
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
@@ -392,6 +393,7 @@ export function resolveAcpModelTarget(
 }
 
 export interface AcpProcessOptions {
+  readonly agent?: RestrictedAgent
   readonly cwd: string
   readonly binaryPath?: string
   readonly extraDirs?: readonly string[]
@@ -414,7 +416,7 @@ interface PendingRpc {
   readonly onAbort?: () => void
 }
 
-interface AcpSessionSetup {
+export interface AcpSessionSetup {
   readonly cwd: string
   readonly mcpServers?: readonly AcpMcpServerHttp[]
   readonly systemPromptAppend?: string
@@ -529,12 +531,31 @@ export class AcpProcess {
   private stderrDecoder = new StringDecoder("utf8")
   private stderrLines: string[] = []
   private closed = false
+  hasThoughtLevel = false
+  supportsFork = false
+  private eagerMcp = false
   private appendMode?: SystemPromptAppendMode
   private exitNotified = false
   private binary: string
 
-  constructor(private readonly options: AcpProcessOptions) {
+  static async start(options: AcpProcessOptions) {
+    if (!options.agent) return new AcpProcess(options)
+    const binaryPath = options.binaryPath ?? resolveAgyBinary()
+    const guard = await prepareAgent(binaryPath, buildAgySpawnEnv())
+    try {
+      return new AcpProcess({ ...options, binaryPath }, guard)
+    } catch (err) {
+      await guard.dispose()
+      throw err
+    }
+  }
+
+  get restricted() { return this.options.agent !== undefined }
+
+  constructor(private readonly options: AcpProcessOptions, private readonly guard?: Awaited<ReturnType<typeof prepareAgent>>) {
+    if (options.agent && !guard) throw new Error("Restricted agents require AcpProcess.start")
     const args = ["acp", "--stdio", "--process-per-session"]
+    if (options.agent && guard) args.push("--agent", options.agent, "--log-file", guard.log)
     if (options.dangerouslySkipPermissions) {
       args.push("--dangerously-skip-permissions")
     }
@@ -547,7 +568,7 @@ export class AcpProcess {
     this.proc = spawn(
       binary,
       args,
-      buildAgySpawnOptions(options),
+      buildAgySpawnOptions(guard ? { ...options, cwd: guard.directory } : options),
     ) as ChildProcessWithoutNullStreams
 
     this.proc.stdin.on("error", (err) => {
@@ -609,6 +630,7 @@ export class AcpProcess {
     })
 
     this.proc.on("close", (code, signal) => {
+      void guard?.dispose().catch(() => {})
       this.closed = true
       const tail = this.stderrLines.join("\n")
       this.failAllPending(
@@ -747,7 +769,7 @@ export class AcpProcess {
       try {
         const outcome: AcpPermissionOutcome = this.options.onPermissionRequest
           ? await this.options.onPermissionRequest(params as AcpPermissionRequestParams)
-          : await this.fallbackAutoSelect(params)
+          : this.restricted ? { outcome: "cancelled" } : await this.fallbackAutoSelect(params)
         this.write({ jsonrpc: "2.0", id, result: { outcome } })
       } catch (err) {
         this.options.onLog?.("warn", "onPermissionRequest failed; auto-cancelling", {
@@ -903,6 +925,9 @@ export class AcpProcess {
       15_000,
     )
     const caps = result?.agentCapabilities
+    this.supportsFork = Boolean(caps?.sessionCapabilities?.fork)
+    const [major, minor, patch] = String(result?.agentInfo?.version).split(".").map(Number)
+    this.eagerMcp = major > 1 || (major === 1 && (minor > 5 || (minor === 5 && patch >= 26)))
     if (isCapabilityObject(caps?.sessionCapabilities?.systemPrompt)) this.appendMode = "standard"
     else if (caps?._meta?.antigravity?.systemPrompt?.append === true) this.appendMode = "antigravity"
     else this.appendMode = undefined
@@ -910,7 +935,9 @@ export class AcpProcess {
   }
 
   private sessionSetupPayload({ cwd, mcpServers = [], systemPromptAppend }: AcpSessionSetup) {
-    const payload = { cwd, mcpServers }
+    const eager = this.eagerMcp && mcpServers.some(server => server.name === "opencode")
+      ? { eagerMcpServers: ["opencode"] } : undefined
+    const payload = { cwd: this.guard?.directory ?? cwd, mcpServers, ...(eager && { _meta: { antigravity: eager } }) }
     if (!systemPromptAppend) return payload
     if (this.appendMode === "standard") {
       return {
@@ -919,17 +946,36 @@ export class AcpProcess {
       }
     }
     if (this.appendMode === "antigravity") {
-      return { ...payload, _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } }
+      return { ...payload, _meta: { antigravity: { ...eager, systemPrompt: { append: systemPromptAppend } } } }
     }
     return payload
   }
 
-  newSession(params: AcpSessionSetup): Promise<any> {
-    return this.request("session/new", this.sessionSetupPayload(params), 30_000)
+  private async open(method: "session/new" | "session/fork" | "session/resume", params: AcpSessionSetup, sessionId?: string) {
+    const result = await this.request(method, { ...this.sessionSetupPayload(params), sessionId }, 30_000)
+    if (method === "session/resume" && result?.sessionId !== undefined && result.sessionId !== sessionId) {
+      throw new Error("Unexpected session/resume ID")
+    }
+    await this.guard?.verify(method, sessionId)
+    if (method === "session/fork" && (!result?.sessionId || result.sessionId === sessionId)) {
+      throw new Error("Invalid session/fork response")
+    }
+    const mode = result?.configOptions?.find((option: { id: string }) => option.id === "mode")?.currentValue ?? result?.modes?.currentModeId
+    if (this.restricted && mode && mode !== "default") await this.setMode(result.sessionId ?? sessionId, "default")
+    this.hasThoughtLevel = result?.configOptions?.some((option: { id: string }) => option.id === "thought_level") ?? false
+    return result
   }
 
-  resumeSession(params: AcpSessionSetup & { readonly sessionId: string }): Promise<any> {
-    return this.request("session/resume", { ...this.sessionSetupPayload(params), sessionId: params.sessionId }, 20_000)
+  newSession(params: AcpSessionSetup) {
+    return this.open("session/new", params)
+  }
+
+  resumeSession(params: AcpSessionSetup & { readonly sessionId: string }) {
+    return this.open("session/resume", params, params.sessionId)
+  }
+
+  forkSession(sessionId: string, params: AcpSessionSetup) {
+    return this.open("session/fork", params, sessionId)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
@@ -937,7 +983,8 @@ export class AcpProcess {
   }
 
   setMode(sessionId: string, modeId: string): Promise<any> {
-    return this.request("session/set_mode", { sessionId, modeId }, 10_000)
+    const mode = this.restricted && modeId !== "plan" ? "default" : modeId
+    return this.request("session/set_mode", { sessionId, modeId: mode }, 10_000)
   }
 
   setConfigOption(sessionId: string, configId: string, value: string): Promise<any> {

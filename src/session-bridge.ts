@@ -79,22 +79,6 @@ class StaleAcpStartError extends Error {
   }
 }
 
-const NATIVE_SHADOWED_TOOLS = new Set([
-  "read",
-  "write",
-  "edit",
-  "multiedit",
-  "apply_patch",
-  "bash",
-  "shell",
-  "grep",
-  "glob",
-  "ls",
-  "list",
-  // agy's own ask_question is bridged to this tool, so don't offer it twice.
-  OPENCODE_QUESTION_TOOL,
-])
-
 export interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
@@ -407,7 +391,7 @@ function buildDescriptors(
   const mcpDescriptors: McpToolDescriptor[] = []
 
   for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID || NATIVE_SHADOWED_TOOLS.has(toolName)) continue
+    if (toolName === ACP_PROVIDER_ID) continue
     const safeName = mcpToolName(toolName, generatedNames)
     if (safeName === undefined) continue
     mcpSafeToOriginal.set(safeName, toolName)
@@ -519,7 +503,7 @@ export class SessionBridgeManager {
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
-  private createProcFn: (options: AcpProcessOptions) => AcpProcess
+  private createProcFn: (options: AcpProcessOptions) => AcpProcess | Promise<AcpProcess>
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private cooldownLoadPromise?: Promise<void> | null
   private disposed = false
@@ -551,7 +535,7 @@ export class SessionBridgeManager {
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
-    this.createProcFn = options?.createProc ?? ((opts) => new AcpProcess(opts))
+    this.createProcFn = options?.createProc ?? AcpProcess.start
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     if (sharedCatalog && sharedCatalog.length > 0) {
       this.catalog = sharedCatalog
@@ -908,7 +892,8 @@ export class SessionBridgeManager {
     if (this.warmSpareLock) return this.warmSpareLock
     const p = (async () => {
       const holder: { owner?: BridgeSession } = {}
-      const proc = this.createProcFn({
+      const proc = await this.createProcFn({
+        agent: "opencode-acp",
         cwd: this.defaultCwd,
         dangerouslySkipPermissions: false,
         onUpdate: (sid, update) => {
@@ -1598,7 +1583,7 @@ export class SessionBridgeManager {
       // Reuse the session's live proc when it survived a soft handoff reset
       // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
       // claim a pre-warmed spare when it matches this session's cwd (already
-      // initialize()d + authenticate()d, mode-agnostic). Otherwise spawn fresh.
+      // initialize()d + authenticate()d for Code Mode). Otherwise spawn fresh.
       let proc: AcpProcess
       let claimedSpare = false
       let reusedLiveProc = false
@@ -1606,13 +1591,14 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed) {
         proc = s.proc
         reusedLiveProc = true
-      } else if (spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      } else if (codeModeEnabled && spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
         this.warmSpare = undefined
         spare.holder.owner = s
         proc = spare.proc
         claimedSpare = true
       } else {
-        proc = this.createProcFn({
+        proc = await this.createProcFn({
+          agent: codeModeEnabled ? "opencode-acp" : undefined,
           cwd: s.cwd,
           dangerouslySkipPermissions: false,
           onUpdate: (sid, update) => this.handleAcpUpdate(s, update, sid),
@@ -1878,6 +1864,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpPermissionRequestParams,
   ): Promise<AcpPermissionOutcome> {
+    if (params.sessionId && params.sessionId !== s.acpSessionId) return { outcome: "cancelled" }
     const opts = params.options ?? []
     const allowOpt =
       opts.find(
@@ -1898,6 +1885,7 @@ export class SessionBridgeManager {
         : { outcome: "cancelled" }
     }
 
+    if (s.proc?.restricted || (!s.proc && s.codeModeEnabled)) return denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" }
     if (s.mode === "auto") {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
@@ -2484,6 +2472,10 @@ export class SessionBridgeManager {
           return
         }
         if (kind !== "tool_call") return
+        if (s.proc?.restricted && !["manage_task", "list_resources", "read_resource"].includes(name)) {
+          void this.handleInterrupt(s.sessionID, "Unexpected tool in restricted agy agent: " + name)
+          return
+        }
 
         this.closeOpenBlocks(turn)
         const rawInput = update.rawInput ?? update.args ?? {}
@@ -2686,8 +2678,12 @@ export class SessionBridgeManager {
     const text: string[] = []
     let errorTail = ""
     let nativeID: string | undefined
-    const proc = this.createProcFn({
-      cwd: this.defaultCwd,
+    const source = options.headers?.["x-opencode-session-id"]
+    const parent = source ? this.sessions.get(source) : undefined
+    const cwd = parent?.cwd ?? this.defaultCwd
+    const proc = await this.createProcFn({
+      agent: "opencode-acp-side",
+      cwd,
       dangerouslySkipPermissions: false,
       onPermissionRequest: async () => ({ outcome: "cancelled" }),
       onElicitation: async () => ({ action: "decline" }),
@@ -2794,7 +2790,7 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
-        if (hdrs["x-opencode-request-kind"] === "compaction") return bridge.summarize(modelID, variant, options)
+        if (["compaction", "generate", "title"].includes(hdrs["x-opencode-request-kind"] ?? "")) return bridge.summarize(modelID, variant, options)
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn

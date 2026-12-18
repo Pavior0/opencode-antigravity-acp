@@ -210,6 +210,10 @@ export default Plugin.define({
       yield* ctx.session.hook("generate", sanitizeOtherModels)
       yield* ctx.session.hook("title", sanitizeOtherModels)
 
+      yield* ctx.session.hook("retry", (input) => Effect.sync(() => {
+        if (input.model.providerID === ACP_PROVIDER_ID) input.decision = { retry: false }
+      }))
+
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
       yield* ctx.session.hook(
         "model.request",
