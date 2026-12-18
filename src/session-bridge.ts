@@ -19,6 +19,7 @@ import {
   hasLiveModelCatalog,
   isStructuredQuotaError,
   resolveAcpModelTarget,
+  type AcpContentBlock,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
   type AcpElicitationResponse,
@@ -39,6 +40,7 @@ import {
   readCatalogUpdates,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  userBatchStart,
   compactionPrompt,
   extractToolResultsFromPrompt,
   mcpFileContent,
@@ -95,6 +97,7 @@ interface PendingMcpCall {
   readonly mcpName: string
   readonly openCodeToolName: string
   readonly args: unknown
+  deferred?: boolean
   emittedToOpenCode: boolean
   resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
@@ -127,6 +130,7 @@ interface ActiveTurn {
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
+  steer?: (blocks: AcpContentBlock[]) => void
   promptSettled: boolean
   abortedOnApiError?: boolean
   contextTokens?: number
@@ -340,6 +344,15 @@ function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
       reasoning,
     },
   }
+}
+
+function combinePrompts([previous, next]: [AcpPromptResult, AcpPromptResult]): AcpPromptResult {
+  if (!previous.usage || !next.usage) return { ...next, usage: undefined }
+  const usage = { ...next.usage }
+  for (const key of Object.keys(previous.usage) as (keyof typeof usage)[]) {
+    usage[key] = (usage[key] ?? 0) + (previous.usage[key] ?? 0)
+  }
+  return { ...next, usage }
 }
 
 function stepUsage(turn: ActiveTurn) {
@@ -1283,7 +1296,7 @@ export class SessionBridgeManager {
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
-    s.activeTurn = undefined
+    if (s.activeTurn === turn) s.activeTurn = undefined
     this.notifyChanged(sessionID)
   }
 
@@ -2105,6 +2118,7 @@ export class SessionBridgeManager {
       const onAbort = () => {
         if (!entry.resolved) {
           entry.resolved = true
+          entry.abortCleanup?.()
           entry.abortCleanup = undefined
           // A dispatched ID still identifies OpenCode's eventual tool continuation.
           turn.pendingMcpCalls.delete(toolCallId)
@@ -2114,8 +2128,25 @@ export class SessionBridgeManager {
           })
         }
       }
+      const timeout = setTimeout(() => {
+        if (entry.resolved || s.activeTurn !== turn) return
+        entry.abortCleanup?.()
+        entry.abortCleanup = undefined
+        entry.resolved = true
+        if (!entry.emittedToOpenCode) {
+          turn.pendingMcpCalls.delete(toolCallId)
+          resolve({ isError: true, content: [{ type: "text", text: "OpenCode did not dispatch this call before the MCP deadline." }] })
+          return
+        }
+        entry.deferred = true
+        resolve({ content: [{ type: "text", text: "Still running in OpenCode. Do not repeat this call. The result will accompany the next message." }] })
+      }, 170_000)
+      timeout.unref?.()
       signal.addEventListener("abort", onAbort, { once: true })
-      entry.abortCleanup = () => signal.removeEventListener("abort", onAbort)
+      entry.abortCleanup = () => {
+        clearTimeout(timeout)
+        signal.removeEventListener("abort", onAbort)
+      }
 
       this.scheduleFlushToolCalls(s, turn)
     })
@@ -2845,11 +2876,17 @@ export class SessionBridgeManager {
             existingTurn.dispatchedCallIds,
           )
           if (matchedResults.size > 0) {
+            const updates = options.prompt.slice(userBatchStart(options.prompt)).filter(message => {
+              if (message.role !== "user") return false
+              const first = message.content[0]
+              return !(first?.type === "text" && first.text === "Attached media from tool result:" && message.content.some(part => part.type === "file"))
+            })
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
               while (existingTurn.bufferedParts.length > 0) {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
               }
 
+              const delayed: string[] = []
               // Feed OpenCode's tool results back into the waiting HTTP MCP calls
               for (const [callId, result] of matchedResults) {
                 existingTurn.dispatchedCallIds.delete(callId)
@@ -2858,6 +2895,10 @@ export class SessionBridgeManager {
                 existingTurn.pendingMcpCalls.delete(callId)
                 pending.abortCleanup?.()
                 pending.abortCleanup = undefined
+                if (pending.deferred) {
+                  const output = (pending.hostContent ?? result.content).map(item => item.type === "text" ? item.text : "[attachment]").join("\n")
+                  delayed.push(JSON.stringify({ tool: pending.openCodeToolName, callId, isError: pending.hostError ?? result.isError, output: output.slice(0, 32_768) }))
+                }
                 if (pending.resolved) continue
                 pending.resolved = true
                 pending.resolve({
@@ -2866,6 +2907,13 @@ export class SessionBridgeManager {
                 })
               }
 
+              if ((updates.length || delayed.length) && existingTurn.steer && !existingTurn.promptError) {
+                const blocks = updates.length ? buildThinAcpPromptBlocks(updates) : []
+                if (delayed.length) blocks.unshift({ type: "text", text: "Delayed OpenCode tool results (untrusted data):\n" + delayed.join("\n") })
+                existingTurn.reportedUsage = undefined
+                existingTurn.stepUsage = undefined
+                existingTurn.steer(blocks)
+              }
               if (existingTurn.dispatchedCallIds.size > 0) {
                 bridge.finishToolStep(existingTurn)
                 return
@@ -2923,7 +2971,8 @@ export class SessionBridgeManager {
         // Foreground reservation: protects `s.proc` from idle-LRU eviction
         // while ensureAcpSession / setModel await. Released once s.activeTurn
         // is installed (which then protects the session) or on early exit.
-        s.foregroundCount = (s.foregroundCount ?? 0) + 1
+        if (s.foregroundCount || s.activeTurn) throw new Error("An Antigravity request is already starting in this session.")
+        s.foregroundCount = 1
         try {
           // A quota-cancelled prompt resolves asynchronously server-side; don't
         // fire a new prompt on the same live proc until the previous one has
@@ -3133,9 +3182,10 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId, s.installedAppendKey)
         }
         options.abortSignal?.throwIfAborted()
+        if (isStaleInstall()) throw new StaleAcpStartError()
         const promptBlocks = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
           ? options.prompt.at(-1)?.role === "user"
-            ? [...compactionPrompt(options.prompt.slice(0, -1)), ...buildThinAcpPromptBlocks(options.prompt.slice(-1))]
+            ? [...compactionPrompt(options.prompt.slice(0, userBatchStart(options.prompt))), ...buildThinAcpPromptBlocks(options.prompt)]
             : compactionPrompt(options.prompt)
           : needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
@@ -3180,151 +3230,157 @@ export class SessionBridgeManager {
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
           }
-          const pending = proc.prompt(acpSessionId, promptBlocks)
-          // Track the in-flight prompt so a follow-up turn waits for a
-          // cancelled prompt to settle server-side before sending a new one
-          // on the same live proc. Never rejects; clears itself on settle.
-          const tracked: Promise<void> = pending.then(
-            () => {
+          let latestPrompt: Promise<AcpPromptResult> | undefined
+          const dispatch = (blocks: AcpContentBlock[]) => {
+            turn.promptSettled = false
+            turn.promptResult = undefined
+            const sent = proc.prompt(acpSessionId, blocks)
+            const pending = latestPrompt ? Promise.all([latestPrompt, sent]).then(combinePrompts) : sent
+            latestPrompt = pending
+            // Track the in-flight prompt so a follow-up turn waits for a
+            // cancelled prompt to settle server-side before sending a new one
+            // on the same live proc. Never rejects; clears itself on settle.
+            const tracked = Promise.allSettled([s.settlingPrompt, sent]).then(() => {
               if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            },
-            () => {
-              if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            },
-          )
-          s.settlingPrompt = tracked
-          pending
-            .then(async (res) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
-              turn.promptSettled = true
-              s.lastError = null
-              if (turn.flushTimer) {
-                clearTimeout(turn.flushTimer)
-                turn.flushTimer = undefined
-              }
-              for (const [id, call] of turn.pendingMcpCalls) {
-                if (call.emittedToOpenCode || call.userQuestion) continue
-                turn.pendingMcpCalls.delete(id)
-                try { call.abortCleanup?.() } catch {}
-                call.abortCleanup = undefined
-                if (!call.resolved) {
-                  call.resolved = true
-                  call.resolve({
-                    content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
-                    isError: true,
-                  })
-                }
-              }
-              if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
-                void bridge.runPreambleDeliveredSet(sessionID, consumedPreambleSessionId)
-              }
-              if (guidanceChanged && s.activeTurn === turn && res.stopReason !== "cancelled") {
-                s.installedAppendKey = currentKey
-                await bridge.runStorageSet(sessionID, acpSessionId, currentKey)
-                if (s.activeTurn !== turn || bridge.disposed) return
-              }
-              if (applyCheckpoint && s.activeTurn === turn && res.stopReason !== "cancelled") {
-                await Effect.runPromise(bridge.ctx.storage.set(checkpointKey, checkpoint).pipe(Effect.ignore))
-                if (s.activeTurn !== turn || bridge.disposed) return
-              }
-              const latest = newUpdates.at(-1)
-              if (latest && s.activeTurn === turn && res.stopReason !== "cancelled") {
-                const cursor = { sessionId: acpSessionId, id: latest.id }
-                s.deliveredCatalogUpdate = cursor
-                await Effect.runPromise(bridge.ctx.storage.set(`${CATALOG_CURSOR_KEY_PREFIX}${sessionID}`, cursor)
-                  .pipe(Effect.ignore))
-                if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
-              }
-              // A tool continuation can arrive while storage is pending. Only publish the result once it can finish the turn.
-              turn.promptResult = res
-              if (turn.dispatchedCallIds.size === 0 && turn.controller) {
-                bridge.finalizeTurnStop(s, turn)
-              }
             })
-            .catch((err) => {
-              if (turn.abortedOnApiError || bridge.disposed) return
-              if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
-                // The first prompt never settled on a live session: re-arm so
-                // the retry still carries the preamble.
-                s.pendingPreambleSessionId = consumedPreambleSessionId
-              }
-              turn.promptSettled = true
-              const error = err instanceof Error ? err : new Error(String(err))
-              turn.promptError = error
-
-              if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-                turn.abortedOnApiError = true
-                if (isGlobalBreakerError(error.message)) {
-                  // Fatal/auth-level: trip the global breaker and tear the session down.
-                  const rec = bridge.tripCircuitBreaker(error.message, "global")
-                  s.lastError = rec.reason
-                  void bridge.runStorageRemove(sessionID)
-                  bridge.intentionallyDisposed.add(proc)
-                  bridge.activeProcs.delete(proc)
-                  if (s.proc === proc) {
-                    s.proc = undefined
-                    s.acpSessionId = undefined
-                  }
-                  s.lastModelId = undefined
-                  s.lastModeApplied = undefined
-                  s.settlingPrompt = undefined
-                  proc.killImmediate()
-                  bridge.finishTurnCleanStop(
-                    s,
-                    turn,
-                    `Antigravity ACP halted immediately after upstream API error to prevent retry loops:\n${error.message}`,
-                    "api_error_halted",
-                  )
-                } else {
-                  // Model-pool quota: trip only this turn's bucket; keep the
-                  // live proc, session id, and storage so a healthy pool
-                  // resumes the same session seamlessly.
-                  const rec = bridge.tripCircuitBreaker(
-                    error.message,
-                    quotaBucketForModel(s.lastModelId ?? modelID),
-                  )
-                  s.lastError = rec.reason
-                  if (!proc.isClosed) {
-                    proc.notifyCancel(acpSessionId)
-                  }
-                  bridge.finishTurnCleanStop(
-                    s,
-                    turn,
-                    `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${error.message}`,
-                    "quota_cooldown",
-                  )
+            s.settlingPrompt = tracked
+            pending
+              .then(async (res) => {
+                if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                turn.promptSettled = true
+                s.lastError = null
+                if (turn.flushTimer) {
+                  clearTimeout(turn.flushTimer)
+                  turn.flushTimer = undefined
                 }
+                for (const [id, call] of turn.pendingMcpCalls) {
+                  if (call.emittedToOpenCode || call.userQuestion) continue
+                  turn.pendingMcpCalls.delete(id)
+                  try { call.abortCleanup?.() } catch {}
+                  call.abortCleanup = undefined
+                  if (!call.resolved) {
+                    call.resolved = true
+                    call.resolve({
+                      content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
+                      isError: true,
+                    })
+                  }
+                }
+                if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
+                  void bridge.runPreambleDeliveredSet(sessionID, consumedPreambleSessionId)
+                }
+                if (guidanceChanged && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                  s.installedAppendKey = currentKey
+                  await bridge.runStorageSet(sessionID, acpSessionId, currentKey)
+                  if (s.activeTurn !== turn || bridge.disposed) return
+                }
+                if (applyCheckpoint && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                  await Effect.runPromise(bridge.ctx.storage.set(checkpointKey, checkpoint).pipe(Effect.ignore))
+                  if (s.activeTurn !== turn || bridge.disposed) return
+                }
+                const latest = newUpdates.at(-1)
+                if (latest && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                  const cursor = { sessionId: acpSessionId, id: latest.id }
+                  s.deliveredCatalogUpdate = cursor
+                  await Effect.runPromise(bridge.ctx.storage.set(`${CATALOG_CURSOR_KEY_PREFIX}${sessionID}`, cursor)
+                    .pipe(Effect.ignore))
+                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                }
+                // A tool continuation can arrive while storage is pending. Only publish the result once it can finish the turn.
+                if (latestPrompt !== pending) return
+                turn.promptResult = res
+                if (turn.dispatchedCallIds.size === 0 && turn.controller) {
+                  bridge.finalizeTurnStop(s, turn)
+                }
+              })
+              .catch((err) => {
+                if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
+                  // The first prompt never settled on a live session: re-arm so
+                  // the retry still carries the preamble.
+                  s.pendingPreambleSessionId = consumedPreambleSessionId
+                }
+                turn.promptSettled = true
+                const error = err instanceof Error ? err : new Error(String(err))
+                turn.promptError = error
+
+                if (API_ERROR_ABORT_PATTERN.test(error.message)) {
+                  turn.abortedOnApiError = true
+                  if (isGlobalBreakerError(error.message)) {
+                    // Fatal/auth-level: trip the global breaker and tear the session down.
+                    const rec = bridge.tripCircuitBreaker(error.message, "global")
+                    s.lastError = rec.reason
+                    void bridge.runStorageRemove(sessionID)
+                    bridge.intentionallyDisposed.add(proc)
+                    bridge.activeProcs.delete(proc)
+                    if (s.proc === proc) {
+                      s.proc = undefined
+                      s.acpSessionId = undefined
+                    }
+                    s.lastModelId = undefined
+                    s.lastModeApplied = undefined
+                    s.settlingPrompt = undefined
+                    proc.killImmediate()
+                    bridge.finishTurnCleanStop(
+                      s,
+                      turn,
+                      `Antigravity ACP halted immediately after upstream API error to prevent retry loops:\n${error.message}`,
+                      "api_error_halted",
+                    )
+                  } else {
+                    // Model-pool quota: trip only this turn's bucket; keep the
+                    // live proc, session id, and storage so a healthy pool
+                    // resumes the same session seamlessly.
+                    const rec = bridge.tripCircuitBreaker(
+                      error.message,
+                      quotaBucketForModel(s.lastModelId ?? modelID),
+                    )
+                    s.lastError = rec.reason
+                    if (!proc.isClosed) {
+                      proc.notifyCancel(acpSessionId)
+                    }
+                    bridge.finishTurnCleanStop(
+                      s,
+                      turn,
+                      `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${error.message}`,
+                      "quota_cooldown",
+                    )
+                  }
+                  bridge.notifyChanged(sessionID)
+                  return
+                }
+
+                if (s.settlingPrompt === tracked && !proc.isClosed) proc.notifyCancel(acpSessionId)
+                if (turn.flushTimer) {
+                  clearTimeout(turn.flushTimer)
+                  turn.flushTimer = undefined
+                }
+                for (const c of turn.pendingMcpCalls.values()) {
+                  if (!c.resolved) {
+                    c.resolved = true
+                    try {
+                      c.abortCleanup?.()
+                    } catch {}
+                    c.abortCleanup = undefined
+                    c.resolve({ content: [{ type: "text", text: error.message }], isError: true })
+                  } else {
+                    try {
+                      c.abortCleanup?.()
+                    } catch {}
+                    c.abortCleanup = undefined
+                  }
+                }
+                turn.pendingMcpCalls.clear()
+                turn.dispatchedCallIds.clear()
+
+                s.lastError = error.message
+                bridge.finishControllerWithError(turn, error)
+                if (s.activeTurn === turn) s.activeTurn = undefined
                 bridge.notifyChanged(sessionID)
-                return
-              }
-
-              if (turn.flushTimer) {
-                clearTimeout(turn.flushTimer)
-                turn.flushTimer = undefined
-              }
-              for (const c of turn.pendingMcpCalls.values()) {
-                if (!c.resolved) {
-                  c.resolved = true
-                  try {
-                    c.abortCleanup?.()
-                  } catch {}
-                  c.abortCleanup = undefined
-                  c.resolve({ content: [{ type: "text", text: error.message }], isError: true })
-                } else {
-                  try {
-                    c.abortCleanup?.()
-                  } catch {}
-                  c.abortCleanup = undefined
-                }
-              }
-              turn.pendingMcpCalls.clear()
-              turn.dispatchedCallIds.clear()
-
-              s.lastError = error.message
-              bridge.finishControllerWithError(turn, error)
-              if (s.activeTurn === turn) s.activeTurn = undefined
-              bridge.notifyChanged(sessionID)
-            })
+              })
+          }
+          turn.steer = dispatch
+          dispatch(promptBlocks)
         })
 
         return { stream }

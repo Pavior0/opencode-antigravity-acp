@@ -578,26 +578,17 @@ export function buildAcpPromptBlocks(
   return blocks
 }
 
-/**
- * Thin-client prompt builder (ToS-compliant).
- * Sends ONLY the raw latest human prompt to `agy acp` with zero injected
- * OpenCode system prompt, zero `<workspace_tools_bridge>` preamble, and zero
- * OpenCode tool/skill serialization. Antigravity owns its own session history
- * via `session/new` / `session/resume` — never replay non-ACP turns.
- */
+export function userBatchStart(prompt: LanguageModelV3Prompt) {
+  let start = prompt.length
+  while (start > 0 && prompt[start - 1].role === "user") start--
+  return start
+}
+
 export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) {
-    return [{ type: "text", text: "Continue." }]
-  }
-  // Latest human user message is the only turn trigger.
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
   const blocks: AcpContentBlock[] = []
-  if (currentUserMsg && currentUserMsg.role === "user") {
+  const messages = prompt.filter(m => m.role !== "system")
+  for (const currentUserMsg of messages.slice(userBatchStart(messages))) {
+    if (currentUserMsg.role !== "user") continue
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
         if (part.text.length > 0) {
@@ -616,10 +607,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
       }
     }
   }
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
-  }
-  return blocks
+  return blocks.length ? blocks : [{ type: "text", text: "Continue." }]
 }
 
 /**
@@ -729,12 +717,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
   }
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") {
-    lastUserIdx--
-  }
-  const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
-  const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
+  const priorMsgs = nonSystem.slice(0, userBatchStart(nonSystem))
 
   const lines: string[] = []
   for (const msg of priorMsgs) {
@@ -775,30 +758,7 @@ export function buildTextOnlyHandoffPromptBlocks(
     })
   }
 
-  if (currentUserMsg && currentUserMsg.role === "user") {
-    for (const part of currentUserMsg.content) {
-      if (part.type === "text") {
-        if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
-        }
-      } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
-      }
-    }
-  }
-
-  if (blocks.length === 0) {
-    blocks.push({ type: "text", text: "Continue." })
-  }
-  return blocks
+  return [...blocks, ...buildThinAcpPromptBlocks(nonSystem)]
 }
 
 /**

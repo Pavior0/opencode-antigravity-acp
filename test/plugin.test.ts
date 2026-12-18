@@ -278,6 +278,64 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
+  test.each(["running", "settled", "rejected"])("handles steering with a tool result (%s)", async state => {
+    const first = Promise.withResolvers<any>()
+    const second = Promise.withResolvers<any>()
+    const prompts: any[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
+        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: (_id: string, blocks: unknown[]) => {
+          prompts.push(blocks)
+          return prompts.length === 1 ? first.promise : second.promise
+        },
+      } as any),
+    })
+    try {
+      bridge.updateContextSnapshot("relay-test", executeSnapshot)
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+      const headers = { "x-opencode-session-id": "relay-test" }
+      const initial = await lm.doStream({ prompt: [user("start")], headers })
+      const result = (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal)
+      const session = (bridge as any).sessions.get("relay-test")
+      const turn = session.activeTurn
+      ;(bridge as any).tryFlushToolCalls(session, turn)
+      const call = (await readAllParts(initial.stream)).find(p => p.type === "tool-call")
+      if (state === "settled") {
+        first.resolve({ stopReason: "end_turn", usage: { inputTokens: 5 } })
+        await session.settlingPrompt
+        expect(turn.promptSettled).toBe(true)
+      }
+      const continuation = await lm.doStream({ headers, prompt: [user("start"), { role: "tool", content: [{
+        type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output: { type: "text", value: "done" },
+      }] }, user("one"), user("two")] })
+      expect((await result).content[0].text).toBe("done")
+      expect(prompts.slice(1)).toEqual([[{ type: "text", text: "one" }, { type: "text", text: "two" }]])
+      if (state === "rejected") {
+        second.reject(new Error("steer failed"))
+        const parts = await readAllParts(continuation.stream)
+        expect(parts.find(p => p.type === "error")?.error.message).toBe("steer failed")
+        expect(session.settlingPrompt).toBeDefined()
+        first.resolve({ stopReason: "cancelled" })
+        await session.settlingPrompt
+        expect(session.settlingPrompt).toBeUndefined()
+        return
+      }
+      first.resolve({ stopReason: "end_turn", usage: { inputTokens: 5 } })
+      await first.promise
+      expect(session.activeTurn).toBe(turn)
+      second.resolve({ stopReason: "end_turn", usage: { inputTokens: 7 } })
+      const parts = await readAllParts(continuation.stream)
+      expect(parts.filter(p => p.type === "finish")).toHaveLength(1)
+      expect(parts.at(-1).providerMetadata[ACP_PROVIDER_ID].billedUsage.inputTokens).toBe(12)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test.each([0, 1, 2])("rejects late and %i queued relay calls after ACP settles while preserving dispatched results", async (count) => {
     let settle!: (value: any) => void
     const prompt = new Promise<any>((resolve) => { settle = resolve })
@@ -810,6 +868,13 @@ describe("History sanitizer & cross-model context handoff", () => {
       true,
     )
     expect(API_ERROR_ABORT_PATTERN.test("Normal response chunk")).toBe(false)
+  })
+
+  test("keeps a batch of steers live and ordered during thin prompts and handoff", () => {
+    const prompt = ["one", "two"].map(text => ({ role: "user" as const, content: [{ type: "text" as const, text }] }))
+    const expected = [{ type: "text", text: "one" }, { type: "text", text: "two" }]
+    expect(buildThinAcpPromptBlocks(prompt)).toEqual(expected)
+    expect(buildTextOnlyHandoffPromptBlocks(prompt)).toEqual(expected)
   })
 
   test("thin prompt blocks send ONLY the raw latest human prompt (zero replay)", () => {
