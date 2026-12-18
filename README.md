@@ -48,11 +48,11 @@ This plugin follows the same official-harness architecture used by tools like **
 
 ## Features
 
-- **Seamless cross-model & fast same-process switching (T3-Code-style `create_with_handoff`):** switch freely between Antigravity ACP and normal OpenCode models—or between different Antigravity models on the same `agy acp` process—in the same session with no lock-outs and no lost context. Normal ACP-to-ACP flow sends the latest human prompt and attachments; Code Mode also forwards pending catalog notices once per live ACP session. Switching models or returning from normal-model turns starts a fresh `agy acp` session (`session/new`) and restores the earlier conversation via a plain-text-only handoff (`buildTextOnlyHandoffPromptBlocks`: ONLY `[Historical user]` / `[Historical assistant]` text, 16k cap, dropping all reasoning, tool calls, tool results, schemas, todos, approvals) followed by the latest prompt. No tool/reasoning replay, ever. Toggling ACP modes reconnects automatically with the same seamless restore.
-- **Code Mode by default + Pure ACP opt-out:** attaches only the single `opencode` Code Mode MCP server (`execute`, `subagent`, etc.) with session-scoped Code Mode guidance (switch via the ACP popover: `+ Code Mode` vs `Pure ACP`). Pure ACP opt-out uses `mcpServers: []` (zero bridged MCPs, 100% native `agy acp`).
-- **Native tool cards:** known `agy` tools use [OpenCode display names and fields](#native-tool-names) in either ACP mode; `agy` still executes them.
-- **Per-turn token usage:** reports uncached input, cache reads/writes, output and reasoning from the ACP prompt response. Missing counters stay unknown; context window occupancy is never counted as billed input.
-- **Robust process & session lifecycle:** process-group teardown, stdio guards, prompt deadlines and `AbortSignal` cancellation, plus session-scoped cleanup when OpenCode sessions are deleted.
+- **Session history:** The bridge resumes a matching conversation and sends the new user messages in order. For a fork at the current tip, it asks agy for `session/fork` with the child's own MCP connection. Earlier branches, edited history, and incompatible sessions start fresh with up to 16,000 characters of user and assistant text. Historical tool calls, results and reasoning are omitted from this handoff.
+- **Steering:** When OpenCode delivers new instructions with tool results, the bridge sends them to the same running agy session and waits for the additional response. OpenCode controls delivery at step boundaries. agy may output its initial answer before the steered answer.
+- **Code Mode (default):** Uses the bundled `opencode-acp` agent with native tools disabled and routes OpenCode tools through a session-scoped HTTP MCP server. OpenCode handles tool execution and permissions. Pure ACP uses the default agy agent with no bridged MCP servers and displays [native tool cards](#native-tool-names).
+- **Context usage:** The bridge reads the latest ACP `usage_update.used` and `size`. It uses per-step token counts when they match occupancy. Otherwise the OpenCode V3 adapter receives occupancy in its input field. The final provider metadata keeps cumulative `billedUsage` separate from `context`.
+- **Robust process & session lifecycle:** process-group teardown, stdio guards, a 170-second MCP soft timeout and `AbortSignal` cancellation, plus session-scoped cleanup when OpenCode sessions are deleted.
 - **Explicit ACP `authenticate()` + oauth env scrub:** after `initialize`, the bridge calls official `authenticate` (`oauth-personal` by default, `gemini-api-key` when `GEMINI_API_KEY` is set, or `ANTIGRAVITY_ACP_AUTH_METHOD` override), ignoring benign already-authenticated errors. When spawning `agy acp` for `oauth-personal`, ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide with the personal login (kept for `gemini-api-key` / `agent-platform`).
 - **Dynamic Live Model & Reasoning Effort Discovery:** Queries `agy acp` (`session/new` `configOptions` + `models.availableModels`), caches the catalog in OpenCode plugin storage (6h TTL, deduplicated across open workspaces), and exposes all models with their individual reasoning efforts (`low`, `medium`, `high`, `xhigh` where supported) without family-collapsing in OpenCode Desktop (`/agy-reload` busts stale language-model caches on reload).
 - **Zero Impact on Normal OpenCode Usage:** `McpRelayServer` (only used for Code Mode) and `agy acp` processes start lazily only when an `antigravity-acp/*` model is invoked. Normal OpenCode providers keep full Code Mode and prompt/response paths untouched.
@@ -87,6 +87,16 @@ This plugin follows the same official-harness architecture used by tools like **
 ---
 
 ## Installation
+
+### Bundled agy agents
+
+Code Mode warmup and auxiliary requests can install or update the bundled `opencode-antigravity-acp` plugin in your user-wide agy configuration. It contains two Markdown agents. Summaries, titles and auxiliary generation use `opencode-acp-side` with tools disabled. A summary can fork a matching history; a title always starts fresh. Auxiliary generation supports text replies only. The main Pure ACP session uses neither agent.
+
+Tested with agy 1.6.0. Restricted workers use a private temporary working directory so project-local agents cannot override the bundled names. OpenCode tools still run in the selected workspace. In Code Mode, Auto and Accept edits keep agy in its default approval mode; the relay handles OpenCode permissions. Pure ACP passes the selected mode to agy. The bridge checks installed agent files and private temporary worker logs because agy can silently fall back to the default agent. If the checks fail, restricted requests stop before sending a prompt. Worker log formats can change across agy releases. This check does not provide an OS sandbox. Review any other MCP servers configured in agy.
+
+Use `agy plugin list --json` to inspect the installation. The bridge respects `agy plugin disable opencode-antigravity-acp`. Use `agy plugin enable opencode-antigravity-acp` to restore it. To remove it permanently, disable the OpenCode integration first, then run `agy plugin uninstall opencode-antigravity-acp`.
+
+Select a supported reasoning effort in OpenCode or specify a variant such as `--model antigravity-acp/gemini-4-hydrogen#low`. After switching Google accounts in the same home directory, use `/agy-reset` before continuing; the bridge cannot distinguish those OAuth identities. The bridge reapplies the selection after a resume or fork. Run `/agy-reload` if the list is stale.
 
 ### Option 1: Install via OpenCode CLI (Recommended)
 
