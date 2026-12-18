@@ -1,5 +1,6 @@
 import type {
   LanguageModelV3,
+  LanguageModelV3Prompt,
   LanguageModelV3CallOptions,
   LanguageModelV3FinishReason,
   LanguageModelV3StreamPart,
@@ -28,7 +29,9 @@ import {
   type AcpProcessOptions,
   type AcpPromptResult,
   type AcpSessionUpdate,
+  type AcpSessionSetup,
 } from "./acp-client.js"
+import { historyDigest } from "./session-history.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
@@ -131,6 +134,8 @@ interface ActiveTurn {
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
   steer?: (blocks: AcpContentBlock[]) => void
+  history?: LanguageModelV3Prompt
+  reply?: string
   promptSettled: boolean
   abortedOnApiError?: boolean
   contextTokens?: number
@@ -205,6 +210,7 @@ interface WarmSpare {
 
 const CATALOG_CURSOR_KEY_PREFIX = "antigravity-acp:catalog-cursor:"
 const decodeCatalogCursor = Schema.decodeUnknownEffect(Schema.Struct({ sessionId: Schema.String, id: Schema.String }))
+const HISTORY_PREFIX = "antigravity-acp:history:"
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
@@ -906,7 +912,8 @@ export class SessionBridgeManager {
     if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
-      if (!s.proc && !s.startLock && typeof await this.runStorageGet(sessionID) === "object") {
+      if (!s.proc && !s.startLock && (typeof await this.runStorageGet(sessionID) === "object" ||
+        await Effect.runPromise(this.ctx.storage.get(HISTORY_PREFIX + sessionID).pipe(Effect.orElseSucceed(() => undefined))))) {
         // Only a foreground request can establish compatibility with a stored append.
         return this.getState(sessionID)
       }
@@ -1446,6 +1453,31 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  private async matchesHistory(sessionID: string, nativeID: string, cwd: string, codeMode: boolean, prompt?: LanguageModelV3Prompt, agent?: string) {
+    if (!prompt || prompt.at(-1)?.role !== "user" || !prompt.some(m => m.role === "assistant") || hasUnseenNonAcpAssistantHistory(prompt)) return false
+    const saved = await Effect.runPromise(this.ctx.storage.get(HISTORY_PREFIX + sessionID).pipe(Effect.orElseSucceed(() => undefined)))
+    return saved === nativeID + ":" + historyDigest(cwd, codeMode, prompt.slice(0, userBatchStart(prompt)), agent)
+  }
+
+  private async forkHistory(proc: AcpProcess, source: string | undefined, setup: AcpSessionSetup, codeMode: boolean, prompt?: LanguageModelV3Prompt, agent?: string) {
+    if (!source || !proc.supportsFork) return
+    const parent = this.sessions.get(source)
+    const stored = await this.runStorageGet(source)
+    const id = typeof stored === "string" ? stored : stored?.sessionId
+    if (!id || !await this.matchesHistory(source, id, setup.cwd, codeMode, prompt, agent)) return
+    const changed = () => this.disposed || this.sessions.get(source) !== parent || parent && (
+      parent.activeTurn || parent.startLock || parent.resetLock || parent.foregroundCount || hasRunningBackgroundCommand(parent)
+      || (parent.acpSessionId && parent.acpSessionId !== id))
+    if (changed()) return
+    try {
+      const fork = await proc.forkSession(id, setup)
+      if (await this.matchesHistory(source, id, setup.cwd, codeMode, prompt, agent) && !changed()) return fork
+      await proc.closeSession(fork.sessionId)
+    } catch (err) {
+      if (!mayFallBackToNewSession(err) && (err as { acpCode?: number }).acpCode !== -32602) throw err
+    }
+  }
+
   private async runStorageGet(sessionID: string): Promise<string | { sessionId: string; appendKey: string } | undefined> {
     try {
       const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
@@ -1467,7 +1499,7 @@ export class SessionBridgeManager {
 
   private runStorageRemove(sessionID: string): Promise<void> {
     return Effect.runPromise(Effect.forEach(
-      [STORAGE_KEY_PREFIX, CATALOG_CURSOR_KEY_PREFIX, PREAMBLE_STORAGE_KEY_PREFIX],
+      [STORAGE_KEY_PREFIX, CATALOG_CURSOR_KEY_PREFIX, PREAMBLE_STORAGE_KEY_PREFIX, HISTORY_PREFIX],
       (prefix) => this.ctx.storage.remove(`${prefix}${sessionID}`).pipe(Effect.ignore),
       { concurrency: 3, discard: true },
     ))
@@ -1494,7 +1526,7 @@ export class SessionBridgeManager {
 
   private async ensureAcpSession(
     s: BridgeSession,
-    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean; readonly guidance?: CodeModeGuidance },
+    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean; readonly guidance?: CodeModeGuidance; readonly prompt?: LanguageModelV3Prompt; readonly skipFork?: boolean },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
     // Join in-flight work instead of fanning out: every waiter that survives a
@@ -1600,10 +1632,12 @@ export class SessionBridgeManager {
     // would otherwise shrink a plain `let` to its `undefined` initializer.
     const adoption: { winner?: { proc: AcpProcess; acpSessionId: string } } = {}
     const startPromise = (async () => {
+      let parentID: string | undefined
       try {
         const info = await Effect.runPromise(
           this.ctx.session.get({ sessionID: s.sessionID as any }),
         )
+        if (info?.fork?.sessionID && info.fork.sessionID !== s.sessionID) parentID = info.fork.sessionID
         const dir = (info as any)?.location?.directory ?? (info as any)?.directory
         if (typeof dir === "string" && dir.length > 0) {
           s.cwd = dir
@@ -1611,6 +1645,7 @@ export class SessionBridgeManager {
       } catch {}
 
       if (this.disposed) throw new PluginDisposedError()
+      if (parentID && opts?.markFreshHandoff && !opts.prompt) throw new StaleAcpStartError()
       const codeModeEnabled = s.codeModeEnabled
       let relayUrl = ""
       if (codeModeEnabled) {
@@ -1693,7 +1728,8 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
         let res: any
         let resumedSessionId: string | undefined
-        if (storedId && Boolean(previousKey) === Boolean(appendKey)) {
+        if (storedId && Boolean(previousKey) === Boolean(appendKey) &&
+          (!(proc.supportsFork || proc.restricted) || await this.matchesHistory(s.sessionID, storedId, s.cwd, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent))) {
           try {
             res = await proc.resumeSession({
               sessionId: storedId,
@@ -1713,13 +1749,13 @@ export class SessionBridgeManager {
         }
 
         if (this.disposed) throw new PluginDisposedError()
+        let inherited = false
         if (!resumedSessionId) {
-          freshSession = true
-          res = await proc.newSession({
-            cwd: s.cwd,
-            mcpServers,
-            systemPromptAppend: initialGuidance(guidance),
-          })
+          const setup = { cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) }
+          const fork = !storedId && parentID && !opts?.skipFork ? await this.forkHistory(proc, parentID, setup, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent) : undefined
+          inherited = !!fork
+          freshSession = !inherited
+          res = fork ?? await proc.newSession(setup)
         }
 
         const [deliveredPreambleId, cursor] = freshSession
@@ -1748,12 +1784,13 @@ export class SessionBridgeManager {
         s.proc = proc
         s.acpSessionId = resumedSessionId ?? String(res.sessionId)
         s.deliveredCatalogUpdate = cursor?.sessionId === s.acpSessionId ? cursor : undefined
-        s.recovery = !storedId ? undefined : !freshSession ? "Resumed the saved agy conversation."
+        s.recovery = inherited ? "Forked the parent agy conversation." : !storedId ? undefined : !freshSession ? "Resumed the saved agy conversation."
           : Boolean(previousKey) !== Boolean(appendKey) ? "Started a new agy conversation because the session instructions changed."
           : "Started a new agy conversation because the saved one could not be resumed."
-        s.installedAppendKey = freshSession ? appendKey : previousKey
+        s.installedAppendKey = freshSession || inherited ? appendKey : previousKey
+        s.lastModelId = undefined
         s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
-        if (!freshSession && deliveredPreambleId === undefined) {
+        if (inherited || (!freshSession && deliveredPreambleId === undefined)) {
           // Pre-upgrade resume: sessions stored before the preamble marker
           // existed have an id but no marker, and already own history — treat
           // the preamble as delivered instead of injecting it mid-conversation.
@@ -2516,6 +2553,7 @@ export class SessionBridgeManager {
           providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
         })
       }
+      if (turn.history) turn.reply = (turn.reply ?? "") + text
       if (!turn.openTextId) {
         turn.openTextId = `t_${++turn.partSeq}`
         this.emitPart(turn, {
@@ -2780,14 +2818,17 @@ export class SessionBridgeManager {
       options.abortSignal?.throwIfAborted()
       await proc.initialize()
       await proc.authenticate()
-      const session = await proc.newSession({ cwd: this.defaultCwd, mcpServers: [] })
+      const setup = { cwd, mcpServers: [] }
+      const fork = options.headers?.["x-opencode-request-kind"] !== "title"
+        ? await this.forkHistory(proc, source, setup, parent?.codeModeEnabled ?? true, options.prompt, parent?.contextSnapshot?.agent) : undefined
+      const session = fork ?? await proc.newSession(setup)
       if (!session?.sessionId) throw new Error("Missing ACP summary session ID")
       const sid = String(session.sessionId)
       nativeID = sid
       await selectModel(proc, sid, resolveAcpModelTarget(this.catalog, modelID, variant))
       options.abortSignal?.throwIfAborted()
       checkCooldown()
-      const result = await proc.prompt(sid, compactionPrompt(options.prompt), { signal: options.abortSignal })
+      const result = await proc.prompt(sid, compactionPrompt(fork ? options.prompt.slice(userBatchStart(options.prompt)) : options.prompt), { signal: options.abortSignal })
       if (upstreamError) throw upstreamError
       if (result.stopReason !== "end_turn" && result.stopReason !== "max_tokens") {
         throw new Error(`Antigravity summary stopped: ${result.stopReason}`)
@@ -2881,6 +2922,10 @@ export class SessionBridgeManager {
               const first = message.content[0]
               return !(first?.type === "text" && first.text === "Attached media from tool result:" && message.content.some(part => part.type === "file"))
             })
+            if (existingTurn.history) {
+              existingTurn.history = options.prompt
+              existingTurn.reply = ""
+            }
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
               while (existingTurn.bufferedParts.length > 0) {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
@@ -3052,7 +3097,9 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
+        const changedHistory = (s.proc?.restricted || s.proc?.supportsFork) && s.acpSessionId && !s.pendingPreambleSessionId &&
+          !await bridge.matchesHistory(sessionID, s.acpSessionId, s.cwd, s.codeModeEnabled, options.prompt, s.contextSnapshot?.agent)
+        const needsHandoff = changedHistory || hasUnseenNonAcpAssistantHistory(options.prompt)
         const checkpoint = hdrs["x-opencode-request-kind"] === "primary"
           ? options.providerOptions?.[ACP_PROVIDER_ID]?.antigravityCheckpoint : undefined
         const checkpointKey = `antigravity-acp:applied-checkpoint:${sessionID}`
@@ -3086,7 +3133,7 @@ export class SessionBridgeManager {
 
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
-          ensured = await bridge.ensureAcpSession(s, { guidance })
+          ensured = await bridge.ensureAcpSession(s, { guidance, prompt: options.prompt, skipFork: !!applyCheckpoint })
         } catch (err) {
           if (err instanceof PluginDisposedError || bridge.disposed) {
             return {
@@ -3145,7 +3192,7 @@ export class SessionBridgeManager {
         if (isStaleInstall()) {
           let retry: Awaited<ReturnType<typeof bridge.ensureAcpSession>>
           try {
-            retry = await bridge.ensureAcpSession(s, { guidance })
+            retry = await bridge.ensureAcpSession(s, { guidance, prompt: options.prompt, skipFork: !!applyCheckpoint })
           } catch (err) {
             const failed = resumeFailedResponse(err)
             if (failed) return failed
@@ -3206,7 +3253,14 @@ export class SessionBridgeManager {
           if (changed.length) promptBlocks.unshift({ type: "text", text: changed.join("\n\n") })
         }
 
+        if (proc.supportsFork || proc.restricted) {
+          await Effect.runPromise(bridge.ctx.storage.remove(HISTORY_PREFIX + sessionID))
+          options.abortSignal?.throwIfAborted()
+          if (isStaleInstall() || bridge.disposed) throw new StaleAcpStartError()
+        }
+        const agent = s.contextSnapshot?.agent
         const turn: ActiveTurn = {
+          history: proc.supportsFork || proc.restricted ? options.prompt : undefined,
           bufferedParts: [],
           partSeq: 0,
           activeNativeTools: new Map(),
@@ -3285,6 +3339,12 @@ export class SessionBridgeManager {
                   await Effect.runPromise(bridge.ctx.storage.set(`${CATALOG_CURSOR_KEY_PREFIX}${sessionID}`, cursor)
                     .pipe(Effect.ignore))
                   if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                }
+                if (latestPrompt !== pending) return
+                if (s.activeTurn === turn && turn.history && turn.reply && res.stopReason === "end_turn" && !turn.dispatchedCallIds.size) {
+                  const digest = historyDigest(s.cwd, s.codeModeEnabled, turn.history, agent, turn.reply)
+                  await Effect.runPromise(bridge.ctx.storage.set(HISTORY_PREFIX + sessionID, acpSessionId + ":" + digest).pipe(Effect.ignore))
+                  if (s.activeTurn !== turn || bridge.disposed) return
                 }
                 // A tool continuation can arrive while storage is pending. Only publish the result once it can finish the turn.
                 if (latestPrompt !== pending) return

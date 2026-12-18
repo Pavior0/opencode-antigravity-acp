@@ -278,6 +278,48 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
+  test("forks the completed parent tip and falls back to text when the history diverges", async () => {
+    const ctx = makeMockCtx()
+    ctx.session.get = ({ sessionID }: { sessionID: string }) => Effect.succeed({
+      location: ctx.location, fork: sessionID === "root" ? undefined : { sessionID: "root" },
+    })
+    const forks: string[] = []
+    const prompts: any[] = []
+    const models: string[] = []
+    let created = 0
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc: ({ onUpdate }) => ({
+        isClosed: false, supportsFork: true, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "new-" + ++created }),
+        forkSession: async (id: string) => { forks.push(id); return { sessionId: "branch" } },
+        setModel: async (id: string) => { models.push(id) },
+        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: async (id: string, blocks: unknown[]) => {
+          prompts.push(blocks)
+          onUpdate?.(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "saved" } })
+          return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const reply = { role: "assistant" as const, content: [{ type: "text" as const, text: "saved" }],
+      providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }
+    const lm = bridge.createLanguageModel("gemini-4-hydrogen")
+    try {
+      await lm.doGenerate({ headers: { "x-opencode-session-id": "root" }, prompt: [user("original")] })
+      for (const text of ["original", "edited"]) {
+        await lm.doGenerate({ headers: { "x-opencode-session-id": text }, prompt: [user(text), reply, user("follow-up")] })
+      }
+      expect(forks).toEqual(["new-1"])
+      expect(models).toEqual(["new-1", "branch", "new-2"])
+      expect(prompts[1]).toEqual([{ type: "text", text: "follow-up" }])
+      expect(prompts[2][0].text).toContain("edited")
+      expect(prompts[2][0].text).not.toContain("original")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test.each(["running", "settled", "rejected"])("handles steering with a tool result (%s)", async state => {
     const first = Promise.withResolvers<any>()
     const second = Promise.withResolvers<any>()
