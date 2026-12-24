@@ -2781,6 +2781,41 @@ describe("Remaining fixes regression", () => {
     expect(JSON.stringify(blocks)).not.toContain("https://example.com")
   })
 
+  test("retires idle children, protects background work and resumes their stored conversation", async () => {
+    const ctx = makeMockCtx()
+    ctx.session.get = ({ sessionID }: { sessionID: string }) => Effect.succeed({
+      location: ctx.location, parentID: sessionID === "child" ? "root" : undefined,
+    })
+    const resumed: string[] = []
+    let created = 0
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+      createProc: () => ({
+        initialize: async () => ({}), authenticate: async () => ({}), isClosed: false,
+        newSession: async () => ({ sessionId: `native-${++created}` }),
+        resumeSession: async ({ sessionId }: { sessionId: string }) => { resumed.push(sessionId); return {} },
+        setMode: async () => {}, setModel: async () => {}, dispose: async () => {},
+        prompt: async () => ({ stopReason: "end_turn" }),
+      } as any),
+    })
+    const send = (sessionID: string) => bridge.createLanguageModel("gemini-4-neon").doGenerate({
+      headers: { "x-opencode-session-id": sessionID }, prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+    })
+    try {
+      await send("root")
+      await bridge.handleIdle("root", false)
+      expect(bridge.getState("root").connected).toBe(true)
+      await send("child")
+      await bridge.handleIdle("child", true)
+      expect(bridge.getState("child").connected).toBe(true)
+      await bridge.handleIdle("child", false)
+      expect(bridge.getState("child").connected).toBe(false)
+      await send("child")
+      expect(resumed).toEqual(["native-2"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("LRU eviction preserves persisted acpSessionId in storage", async () => {
     const factoryCalls: any[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
@@ -3597,6 +3632,21 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     expect(questionIndex).toBeGreaterThan(parts.indexOf(results[1]))
     await bridge.handleInterrupt("ses-question")
     await bridge.disposeAll()
+  })
+
+  test("only cancels the parked question on the matching execution end", async () => {
+    const { bridge, lm, headers, user, responses } = makeQuestionBridge()
+    const SESSION = headers["x-opencode-session-id"]
+    try {
+      await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
+      await bridge.executionEnded(SESSION, Date.now() - 60_000)
+      expect(bridge.getState(SESSION).busy).toBe(true)
+      await bridge.executionEnded(SESSION, Date.now())
+      expect(bridge.getState(SESSION).busy).toBe(false)
+      expect(responses).toEqual([{ action: "cancel" }])
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("cancels when the user dismisses the question", async () => {

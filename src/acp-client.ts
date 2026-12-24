@@ -431,6 +431,7 @@ function isCapabilityObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
 
+const STARTUP_TIMEOUT_MS = 60_000
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
 
 const MAX_STDERR_LINES = 200
@@ -925,7 +926,7 @@ export class AcpProcess {
         clientCapabilities: { elicitation: { form: {} } },
         clientInfo: { name: "acp-bridge", version: "0.2.2" },
       },
-      15_000,
+      STARTUP_TIMEOUT_MS,
     )
     const caps = result?.agentCapabilities
     this.supportsFork = Boolean(caps?.sessionCapabilities?.fork)
@@ -955,7 +956,7 @@ export class AcpProcess {
   }
 
   private async open(method: "session/new" | "session/fork" | "session/resume", params: AcpSessionSetup, sessionId?: string) {
-    const result = await this.request(method, { ...this.sessionSetupPayload(params), sessionId }, 30_000)
+    const result = await this.request(method, { ...this.sessionSetupPayload(params), sessionId }, STARTUP_TIMEOUT_MS)
     if (method === "session/resume" && result?.sessionId !== undefined && result.sessionId !== sessionId) {
       throw new Error("Unexpected session/resume ID")
     }
@@ -1022,7 +1023,7 @@ export class AcpProcess {
       payload._meta = { apiKey: params.apiKey }
     }
     try {
-      return await this.request("authenticate", payload, 10_000)
+      return await this.request("authenticate", payload, STARTUP_TIMEOUT_MS)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined

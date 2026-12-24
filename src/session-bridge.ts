@@ -121,6 +121,7 @@ interface PendingMcpCall {
 const isToolAbort = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Literal("aborted") }) }))
 
 interface ActiveTurn {
+  readonly startedAt: number
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
   readonly bufferedParts: LanguageModelV3StreamPart[]
@@ -150,6 +151,8 @@ interface ActiveTurn {
 }
 
 interface BridgeSession {
+  isChild?: boolean
+  idleTimer?: ReturnType<typeof setTimeout>
   backgroundCommands?: { sessionId: string; calls: Set<string> }
   recovery?: string
   readonly sessionID: string
@@ -1007,41 +1010,65 @@ export class SessionBridgeManager {
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
-      const victimID = this.warmedIdleSessions.find((id) => {
-        const v = this.sessions.get(id)
-        return (
-          !!v &&
-          !hasRunningBackgroundCommand(v) &&
-          !v.activeTurn &&
-          !v.startLock &&
-          !(v.foregroundCount && v.foregroundCount > 0) &&
-          v.proc &&
-          !v.proc.isClosed
-        )
-      })
-      if (!victimID) break
-      // Re-verify immediately before teardown so a turn that just started is
-      // never interrupted by eviction.
-      const victim = this.sessions.get(victimID)
-      if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
-      this.untrackWarmedIdle(victimID)
-      try {
-        // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
-        // it must NOT call resetSession / runStorageRemove, which would erase
-        // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
-        }
-      } catch {}
+      const victim = this.warmedIdleSessions.map(id => this.sessions.get(id)).find(s => s && this.canRetire(s))
+      if (!victim) break
+      await this.retire(victim)
     }
+  }
+
+  async handleIdle(sessionID: string, hasBackground: boolean): Promise<void> {
+    const s = this.sessions.get(sessionID)
+    if (!s) return
+    clearTimeout(s.idleTimer)
+    s.idleTimer = undefined
+    if (hasBackground || !this.canRetire(s)) return
+    if (s.isChild) return this.retire(s)
+    const proc = s.proc
+    s.idleTimer = setTimeout(() => {
+      if (s.proc === proc) void this.retire(s)
+    }, 300_000)
+    s.idleTimer.unref?.()
+  }
+
+  async executionEnded(sessionID: string, created: number, reason?: string): Promise<void> {
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (!s || !turn || created < turn.startedAt) return
+    if (!reason && (turn.controller || !turn.dispatchedCallIds.size)) return
+    const proc = s.proc
+    const settling = s.settlingPrompt
+    await this.handleInterrupt(sessionID, reason ?? "OpenCode execution ended")
+    if (!proc || s.proc !== proc || !this.canRetire(s)) return
+    if (!settling || !s.settlingPrompt) return this.handleIdle(sessionID, false)
+    if (s.settlingPrompt !== settling) return
+    const timer = setTimeout(() => {
+      if (s.proc !== proc || s.settlingPrompt !== settling || !this.canRetire(s)) return
+      s.settlingPrompt = undefined
+      void this.retire(s)
+    }, SETTLING_PROMPT_TIMEOUT_MS)
+    timer.unref?.()
+    void settling.then(() => {
+      clearTimeout(timer)
+      if (s.proc === proc && !s.settlingPrompt && this.canRetire(s)) void this.handleIdle(sessionID, false)
+    })
+  }
+
+  private canRetire(s: BridgeSession) {
+    return !this.disposed && !!s.proc && !s.activeTurn && !s.foregroundCount && !s.startLock &&
+      !s.resetLock && !hasRunningBackgroundCommand(s)
+  }
+
+  private async retire(s: BridgeSession) {
+    const proc = s.proc
+    if (!proc || !this.canRetire(s)) return
+    this.untrackWarmedIdle(s.sessionID)
+    clearTimeout(s.idleTimer)
+    s.idleTimer = undefined
+    this.intentionallyDisposed.add(proc)
+    this.activeProcs.delete(proc)
+    s.proc = undefined
+    if (!proc.isClosed) await proc.dispose().catch(() => {})
+    this.notifyChanged(s.sessionID)
   }
 
   private untrackWarmedIdle(sessionID: string): void {
@@ -1106,6 +1133,7 @@ export class SessionBridgeManager {
   async resetSession(sessionID: string): Promise<SessionPublicState> {
     const s = this.sessions.get(sessionID)
     if (s) {
+      clearTimeout(s.idleTimer)
       // Publish a completion barrier BEFORE doing anything async: joiners in
       // ensureAcpSession (and its stale-start retry) await this lock, so a
       // replacement session never reads storage or spawns until our cleanup —
@@ -1398,6 +1426,7 @@ export class SessionBridgeManager {
     }
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
+      clearTimeout(s.idleTimer)
       if (s.activeTurn) {
         this.finishTurnCleanStop(
           s,
@@ -1639,6 +1668,7 @@ export class SessionBridgeManager {
         const info = await Effect.runPromise(
           this.ctx.session.get({ sessionID: s.sessionID as any }),
         )
+        s.isChild = !!info.parentID
         if (info?.fork?.sessionID && info.fork.sessionID !== s.sessionID) parentID = info.fork.sessionID
         const dir = (info as any)?.location?.directory ?? (info as any)?.directory
         if (typeof dir === "string" && dir.length > 0) {
@@ -1705,8 +1735,6 @@ export class SessionBridgeManager {
           }
         }
         if (this.disposed) throw new PluginDisposedError()
-        // Unbounded waits above (initialize/authenticate, possibly gated for a
-        // long time): re-check before touching storage or the ACP session.
         throwIfStale()
         // Code Mode by default: attaches the 'opencode' MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
@@ -2919,6 +2947,8 @@ export class SessionBridgeManager {
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         if (["compaction", "generate", "title"].includes(hdrs["x-opencode-request-kind"] ?? "")) return bridge.summarize(modelID, variant, options)
         const s = bridge.getOrCreateSession(sessionID)
+        clearTimeout(s.idleTimer)
+        s.idleTimer = undefined
 
         if ((hdrs["x-opencode-request-kind"] === "primary" || options.toolChoice || options.tools) && s.contextSnapshot) {
           const choice = options.toolChoice
@@ -3274,6 +3304,7 @@ export class SessionBridgeManager {
         }
         const agent = s.contextSnapshot?.agent
         const turn: ActiveTurn = {
+          startedAt: Date.now(),
           history: proc.supportsFork || proc.restricted ? options.prompt : undefined,
           bufferedParts: [],
           partSeq: 0,

@@ -282,11 +282,15 @@ export default Plugin.define({
         )
       }
 
+      yield* ctx.session.hook("experimental.idle", ({ sessionID, background }) =>
+        Effect.promise(() => bridge.handleIdle(sessionID, background.length > 0)),
+      )
+
       // Ensure Stop / Esc / failures / session deletion interrupt or dispose `agy acp` cleanly
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: ["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed", "session.deleted"],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
@@ -299,11 +303,11 @@ export default Plugin.define({
                   await bridge.deleteSession(sid)
                   return
                 }
-                await bridge.handleInterrupt(
-                  sid,
+                await bridge.executionEnded(
+                  sid, evt.created,
                   evt.type === "session.execution.interrupted"
                     ? "Interrupted by user"
-                    : "Session execution failed",
+                    : evt.type === "session.execution.failed" ? "Session execution failed" : undefined,
                 )
               })
             }),
