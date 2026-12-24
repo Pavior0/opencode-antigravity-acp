@@ -3179,7 +3179,7 @@ describe("Remaining fixes regression", () => {
       pending.resolve({ stopReason: "cancelled" })
       await waitFor(() => events.includes("dispose"))
       const next = send()
-      await waitFor(() => !!(bridge as any).sessions.get("child").foregroundCount || events.includes("resume"))
+      await waitFor(() => !!(bridge as any).sessions.get("child").foregroundReserved || events.includes("resume"))
       exit.resolve()
       await idle
       await readAllParts((await next).stream)
@@ -3281,7 +3281,7 @@ describe("Remaining fixes regression", () => {
     await waitFor(() => bridge.getState("fg2").connected)
     // Simulate a doStream foreground reservation on the oldest session.
     const s1 = (bridge as any).getOrCreateSession("fg1")
-    s1.foregroundCount = 1
+    s1.foregroundReserved = true
     await bridge.warmSession("fg3")
     await waitFor(() => bridge.getState("fg3").connected)
     await new Promise((r) => setTimeout(r, 50))
@@ -3293,7 +3293,7 @@ describe("Remaining fixes regression", () => {
     expect(bridge.getState("fg2").connected).toBe(false)
     // Storage for the evicted idle session is still preserved.
     expect(await (bridge as any).runStorageGet("fg2")).toBe("acp-fg-1")
-    s1.foregroundCount = 0
+    s1.foregroundReserved = false
     await bridge.disposeAll()
   })
 

@@ -661,33 +661,13 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
   return false
 }
 
-/**
- * T3-Code-style `create_with_handoff` detector.
- * Returns true only when there are UNSEEN non-ACP assistant turns since the
- * last ACP turn (i.e. the user switched to a normal model and back).
- * Normal ACP-to-ACP flow (only ACP assistant turns + latest user) returns false.
- *
- * Local plugin status replies (`localStatus: true`) are skipped entirely:
- * they are neither a completed ACP handoff checkpoint nor a foreign model turn.
- */
+/** Local status replies do not advance the ACP history checkpoint. */
 export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) return false
-  let lastAcpIdx = -1
-  for (let i = nonSystem.length - 1; i >= 0; i--) {
-    const msg = nonSystem[i] as any
-    if (isLocalStatusMessage(msg)) continue
-    if (hasAcpMarker(nonSystem[i])) {
-      lastAcpIdx = i
-      break
-    }
-  }
-  const unseen = nonSystem.slice(lastAcpIdx + 1)
-  for (const msg of unseen) {
-    if (isLocalStatusMessage(msg as any)) continue
-    if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
-    if (msg.content.length === 0) continue
-    if (!hasAcpMarker(msg)) return true
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const message = prompt[i]
+    if (message.role !== "assistant" || isLocalStatusMessage(message)) continue
+    if (hasAcpMarker(message)) return false
+    if (message.content.length) return true
   }
   return false
 }
@@ -872,37 +852,17 @@ export function extractSafeAcpContext(systemParts: ReadonlyArray<any>): string {
  * bridge does not automatically replay an erroring request on server restart.
  */
 export function isSyntheticRestartAfterError(prompt: LanguageModelV3Prompt): boolean {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  if (nonSystem.length === 0) return false
+  const last = prompt.findLast(message => message.role !== "system")
+  if (last?.role !== "user" || !last.content.some(part =>
+    part.type === "text" && typeof part.text === "string" && part.text.includes("The server restarted while you were working."),
+  )) return false
 
-  const last = nonSystem[nonSystem.length - 1]
-  if (last.role !== "user") return false
-
-  const lastText = last.content
-    .filter(
-      (p): p is { type: "text"; text: string } =>
-        p.type === "text" && typeof p.text === "string",
-    )
-    .map((p) => p.text)
-    .join("\n")
-
-  if (!lastText.includes("The server restarted while you were working.")) return false
-
-  for (let i = nonSystem.length - 2; i >= 0; i--) {
-    const msg = nonSystem[i]
-    if (msg.role !== "assistant") continue
-    const assistantText = msg.content
-      .filter(
-        (p): p is { type: "text"; text: string } =>
-          p.type === "text" && typeof p.text === "string",
-      )
-      .map((p) => p.text)
-      .join("\n")
-    return (
-      assistantText.includes("Antigravity ACP halted") ||
-      API_ERROR_ABORT_PATTERN.test(assistantText)
-    )
+  const assistant = prompt.findLast(message => message.role === "assistant")
+  if (!assistant) return false
+  const chunks: string[] = []
+  for (const part of assistant.content) {
+    if (part.type === "text" && typeof part.text === "string") chunks.push(part.text)
   }
-
-  return false
+  const text = chunks.join("\n")
+  return text.includes("Antigravity ACP halted") || API_ERROR_ABORT_PATTERN.test(text)
 }

@@ -15,11 +15,18 @@ import {
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
-import { AcpRpc } from "./rpc.js"
+import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
 import { DiscoveryCooldown, SessionBridgeManager } from "./session-bridge.js"
 
 function rpcMessage(cause: unknown) {
   return cause instanceof Error ? cause.message : "Antigravity ACP operation failed."
+}
+
+function sessionRpc<E>(
+  error: (type: "acp.failed", message: string, data: null) => E,
+  run: () => Promise<AcpSessionState>,
+) {
+  return Effect.tryPromise({ try: run, catch: cause => error("acp.failed", rpcMessage(cause), null) })
 }
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
@@ -250,38 +257,20 @@ export default Plugin.define({
           return Effect.sync(() => bridge.getState(sessionID))
         },
         setMode: (input, { error }) => {
-          const { sessionID, mode } = input as {
-            sessionID: string
-            mode: "auto" | "accept-edits" | "default" | "plan"
-          }
-          return Effect.tryPromise({
-            try: () => bridge.setMode(sessionID, mode),
-            catch: cause => error("acp.failed", rpcMessage(cause), null),
-          })
+          const { sessionID, mode } = input as { sessionID: string; mode: AcpMode }
+          return sessionRpc(error, () => bridge.setMode(sessionID, mode))
         },
         setCodeMode: (input, { error }) => {
-          const { sessionID, codeModeEnabled } = input as {
-            sessionID: string
-            codeModeEnabled: boolean
-          }
-          return Effect.tryPromise({
-            try: () => bridge.setCodeMode(sessionID, codeModeEnabled),
-            catch: cause => error("acp.failed", rpcMessage(cause), null),
-          })
+          const { sessionID, codeModeEnabled } = input as { sessionID: string; codeModeEnabled: boolean }
+          return sessionRpc(error, () => bridge.setCodeMode(sessionID, codeModeEnabled))
         },
         resetSession: (input, { error }) => {
           const { sessionID } = input as { sessionID: string }
-          return Effect.tryPromise({
-            try: () => bridge.resetSession(sessionID),
-            catch: cause => error("acp.failed", rpcMessage(cause), null),
-          })
+          return sessionRpc(error, () => bridge.resetSession(sessionID))
         },
         warmSession: (input, { error }) => {
           const { sessionID } = input as { sessionID?: string }
-          return Effect.tryPromise({
-            try: () => bridge.warmSession(sessionID),
-            catch: cause => error("acp.failed", rpcMessage(cause), null),
-          })
+          return sessionRpc(error, () => bridge.warmSession(sessionID))
         },
         reloadModels: (_, { error }) =>
           Effect.gen(function* () {

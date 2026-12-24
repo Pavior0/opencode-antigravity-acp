@@ -1,6 +1,7 @@
 import { Rpc } from "@opencode/plugin/rpc"
 
-export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
+const modeSchema = { type: "string", enum: ["auto", "accept-edits", "default", "plan"] } as const
+export type AcpMode = typeof modeSchema.enum[number]
 
 export interface AcpSessionState {
   readonly recovery: string | null
@@ -30,7 +31,7 @@ const stateSchema = {
   type: "object",
   properties: {
     sessionID: { type: "string" },
-    mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+    mode: modeSchema,
     codeModeEnabled: { type: "boolean" },
     starting: { type: "boolean" },
     recovery: { anyOf: [{ type: "string" }, { type: "null" }] },
@@ -74,7 +75,7 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
-          mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
+          mode: modeSchema,
         },
         required: ["sessionID", "mode"],
         additionalProperties: false,
