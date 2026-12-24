@@ -10,7 +10,7 @@ import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
-import { Effect, Schema } from "effect"
+import { Effect, Option, Schema } from "effect"
 import {
   AcpProcess,
   AgyNotFoundError,
@@ -31,7 +31,7 @@ import {
   type AcpSessionUpdate,
   type AcpSessionSetup,
 } from "./acp-client.js"
-import { historyDigest } from "./session-history.js"
+import { acpIdentity, historyDigest } from "./session-history.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
@@ -219,7 +219,6 @@ const HISTORY_PREFIX = "antigravity-acp:history:"
 const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
-const MODEL_CATALOG_STORAGE_KEY = "antigravity-acp:model-catalog:v1"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
 // OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>".
 const DEFAULT_SESSION_TITLE_RE =
@@ -290,39 +289,56 @@ function isGlobalBreakerError(message: string): boolean {
   return /\(code 403\)|PERMISSION_DENIED/i.test(message)
 }
 
-let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
-let sharedCatalogUpdatedAt = 0
-let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
+interface CatalogCache {
+  models?: readonly AcpDiscoveredModel[]
+  updatedAt: number
+  discovering?: Promise<void>
+  saving?: Promise<void>
+}
+
+const catalogs = new Map<string, CatalogCache>()
 
 export function resetSharedCatalogForTests(): void {
-  sharedCatalog = undefined
-  sharedCatalogUpdatedAt = 0
-  sharedDiscoveryPromise = undefined
+  catalogs.clear()
 }
 
-function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
-  if (!Array.isArray(raw) || raw.length === 0) return false
-  return raw.every(
-    (item) =>
-      item &&
-      typeof item === "object" &&
-      typeof (item as any).id === "string" &&
-      typeof (item as any).name === "string" &&
-      typeof (item as any).defaultAcpModelId === "string" &&
-      Array.isArray((item as any).variants),
-  )
+function catalogFor(identity: string) {
+  const cached = catalogs.get(identity)
+  if (cached) return cached
+  const cache: CatalogCache = { updatedAt: 0 }
+  catalogs.set(identity, cache)
+  return cache
 }
 
-function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDiscoveredModel[] {
-  return models.map((m) => ({
-    ...m,
-    family: m.family || m.id,
-    contextLimit: m.contextLimit ?? sharedCatalog?.find(model => model.id === m.id)?.contextLimit,
-  }))
+const decodeCatalog = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
+  updatedAt: Schema.Finite,
+  models: Schema.NonEmptyArray(Schema.Struct({
+    id: Schema.NonEmptyString,
+    name: Schema.String,
+    defaultAcpModelId: Schema.NonEmptyString,
+    family: Schema.optional(Schema.String),
+    contextLimit: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+    deprecated: Schema.optional(Schema.Boolean),
+    variants: Schema.Array(Schema.Struct({
+      id: Schema.String,
+      acpModelId: Schema.String,
+      thoughtLevel: Schema.optional(Schema.String),
+    })),
+  })),
+})))
+
+function mergeCatalog(live: readonly AcpDiscoveredModel[], previous: readonly AcpDiscoveredModel[] = []) {
+  const missing = new Map(previous.map(model => [model.id, model]))
+  const active = live.map(model => {
+    const contextLimit = model.contextLimit ?? missing.get(model.id)?.contextLimit
+    missing.delete(model.id)
+    return { ...model, family: model.family || model.id, contextLimit }
+  })
+  return [...active, ...Array.from(missing.values(), model => ({ ...model, deprecated: true }))]
 }
 
 function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
-  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants, m.contextLimit]))
+  return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants, m.contextLimit, m.deprecated]))
 }
 
 function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
@@ -552,6 +568,9 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
+  private readonly identity = acpIdentity()
+  private readonly cache = catalogFor(this.identity)
+  private readonly catalogKey = `antigravity-acp:model-catalog:v2:${this.identity}`
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
   private onCatalogChanged?: () => void
@@ -590,9 +609,7 @@ export class SessionBridgeManager {
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
     this.createProcFn = options?.createProc ?? AcpProcess.start
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      this.catalog = sharedCatalog
-    }
+    this.adoptCatalog()
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
         const s = this.sessions.get(sessionID)
@@ -619,91 +636,54 @@ export class SessionBridgeManager {
     return this.catalog
   }
 
-  async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      const prevSig = catalogSignature(this.catalog)
-      this.catalog = sharedCatalog
-      return {
-        stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
-        changed: prevSig !== catalogSignature(sharedCatalog),
-      }
-    }
-
-    try {
-      const raw = (await Effect.runPromise(
-        this.ctx.storage.get(MODEL_CATALOG_STORAGE_KEY),
-      )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
-      if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
-        const normalized = normalizeCatalog(raw.models)
-        const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
-        const prevSig = catalogSignature(this.catalog)
-        sharedCatalog = normalized
-        sharedCatalogUpdatedAt = updatedAt
-        this.catalog = normalized
-        return {
-          stale: Date.now() - updatedAt > MODEL_CATALOG_TTL_MS,
-          changed: prevSig !== catalogSignature(normalized),
-        }
-      }
-    } catch {}
-
-    return { stale: true, changed: false }
+  private adoptCatalog() {
+    const models = this.cache.models
+    if (!models) return false
+    const changed = catalogSignature(models) !== catalogSignature(this.catalog)
+    this.catalog = models
+    return changed
   }
 
-  private async persistCatalog(
-    models: readonly AcpDiscoveredModel[],
-    updatedAt: number,
-  ): Promise<void> {
-    try {
-      await Effect.runPromise(
-        this.ctx.storage.set(MODEL_CATALOG_STORAGE_KEY, {
-          version: 1,
-          updatedAt,
-          models: models as unknown as any,
-        }),
-      )
-    } catch {}
+  async loadCachedModels() {
+    const cache = this.cache
+    if (!cache.models) {
+      const raw = await Effect.runPromise(this.ctx.storage.get(this.catalogKey).pipe(Effect.orElseSucceed(() => undefined)))
+      const decoded = decodeCatalog(raw)
+      if (!cache.models && Option.isSome(decoded)) {
+        cache.models = decoded.value.models
+        cache.updatedAt = decoded.value.updatedAt
+      }
+    }
+    return { stale: Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS, changed: this.adoptCatalog() }
   }
 
-  async refreshModels(options?: {
-    readonly force?: boolean
-  }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
-    if (
-      !options?.force &&
-      sharedCatalog &&
-      sharedCatalog.length > 0 &&
-      Date.now() - sharedCatalogUpdatedAt <= MODEL_CATALOG_TTL_MS
-    ) {
-      const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
-      this.catalog = sharedCatalog
-      return { models: this.catalog, changed }
+  private saveCatalog(models: readonly AcpDiscoveredModel[], updatedAt: number) {
+    const cache = this.cache
+    cache.models = models
+    cache.updatedAt = updatedAt
+    const write = async () => {
+      await Effect.runPromise(this.ctx.storage.set(this.catalogKey, JSON.stringify({ updatedAt, models })).pipe(Effect.ignore))
     }
+    cache.saving = (cache.saving ?? Promise.resolve()).then(write, write)
+    return cache.saving
+  }
 
-    if (!sharedDiscoveryPromise) {
-      sharedDiscoveryPromise = (async () => {
-        const discovered = await this.discoverModelsFn(this.defaultCwd)
-        const normalized = normalizeCatalog(discovered)
-        if (normalized.length > 0) {
-          const updatedAt = Date.now()
-          sharedCatalog = normalized
-          sharedCatalogUpdatedAt = updatedAt
-          await this.persistCatalog(normalized, updatedAt)
-        }
-        return normalized
-      })().finally(() => {
-        sharedDiscoveryPromise = undefined
-      })
+  async refreshModels(options?: { readonly force?: boolean }) {
+    this.checkIdentity()
+    const cache = this.cache
+    if (options?.force || !cache.models || Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS) {
+      const previous = cache.models
+      cache.discovering ??= this.discoverModelsFn(this.defaultCwd).then(async live => {
+        if (live.length && cache.models === previous) await this.saveCatalog(mergeCatalog(live, cache.models), Date.now())
+      }).finally(() => { cache.discovering = undefined })
+      await cache.discovering
     }
+    const changed = this.adoptCatalog()
+    return { models: this.catalog, changed }
+  }
 
-    const normalized = await sharedDiscoveryPromise
-    if (normalized.length === 0) {
-      return { models: this.catalog, changed: false }
-    }
-
-    const prevSig = catalogSignature(this.catalog)
-    this.catalog = normalized
-    const changed = prevSig !== catalogSignature(normalized)
-    return { models: normalized, changed }
+  private checkIdentity() {
+    if (this.identity !== acpIdentity()) throw new Error("Antigravity authentication settings changed. Reload the plugin before continuing.")
   }
 
   async refreshModelsInBackground(): Promise<boolean> {
@@ -911,6 +891,7 @@ export class SessionBridgeManager {
    */
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
     if (this.disposed) return this.getState(sessionID ?? "")
+    this.checkIdentity()
     try {
       await this.loadPersistedCooldown()
     } catch {}
@@ -1846,16 +1827,10 @@ export class SessionBridgeManager {
         }
 
         if (hasLiveModelCatalog(res)) {
-          const live = normalizeCatalog(buildModelCatalog(res))
-          if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
-            const updatedAt = Date.now()
-            this.catalog = live
-            sharedCatalog = live
-            sharedCatalogUpdatedAt = updatedAt
-            void this.persistCatalog(live, updatedAt)
-            if (!this.disposed) {
-              this.onCatalogChanged?.()
-            }
+          const live = buildModelCatalog(res)
+          if (live.length) {
+            void this.saveCatalog(mergeCatalog(live, this.cache.models), Date.now())
+            if (this.adoptCatalog() && !this.disposed) this.onCatalogChanged?.()
           }
         }
 
@@ -2492,8 +2467,10 @@ export class SessionBridgeManager {
         const model = this.catalog.find(m => m.id === s.lastModelId || m.variants.some(v => v.acpModelId === s.lastModelId))
         if (model && (model.contextLimit ?? 1048576) !== size) {
           this.catalog = this.catalog.map(m => m === model ? { ...m, contextLimit: size } : m)
-          sharedCatalog = this.catalog
-          void this.persistCatalog(this.catalog, Date.now())
+          if (this.cache.models) {
+            const models = this.cache.models.map(m => m.id === model.id ? { ...m, contextLimit: size } : m)
+            void this.saveCatalog(models, this.cache.updatedAt)
+          }
           this.onCatalogChanged?.()
         }
       }
@@ -2942,6 +2919,7 @@ export class SessionBridgeManager {
             ),
           }
         }
+        bridge.checkIdentity()
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined

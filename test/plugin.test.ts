@@ -770,6 +770,47 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     await bridge.disposeAll()
   })
 
+  test("scopes cached catalogs by profile, restores deprecated models and revives returning models", async () => {
+    const before = process.env.ANTIGRAVITY_ACP_PROFILE
+    const ctx = makeMockCtx()
+    const model = (id: string) => ({ id, name: id, defaultAcpModelId: id, variants: [] })
+    let live: AcpDiscoveredModel[] = [{ ...model("old"), contextLimit: 128_000 }, model("active")]
+    const open = (profile: string) => {
+      process.env.ANTIGRAVITY_ACP_PROFILE = profile
+      return new SessionBridgeManager(ctx, ".", undefined, { discoverModels: async () => live })
+    }
+    try {
+      const a = open("a")
+      await a.refreshModels()
+      live = [model("active")]
+      await a.refreshModels({ force: true })
+      expect(a.getModels()[1]).toMatchObject({ id: "old", deprecated: true, contextLimit: 128_000 })
+      expect(() => resolveAcpModelTarget(a.getModels(), "old")).toThrow("no longer advertised")
+      const b = open("b")
+      expect((await b.loadCachedModels()).stale).toBe(true)
+      live = [model("different")]
+      await b.refreshModels()
+      expect(b.getModels().map(m => m.id)).toEqual(["different"])
+      await expect(a.refreshModels({ force: true })).rejects.toThrow("authentication settings changed")
+      await Promise.all([a.disposeAll(), b.disposeAll()])
+      resetSharedCatalogForTests()
+      const restored = open("a")
+      expect((await restored.loadCachedModels()).stale).toBe(false)
+      expect(restored.getModels()).toEqual(a.getModels())
+      live = []
+      await restored.refreshModels({ force: true })
+      expect(restored.getModels()).toEqual(a.getModels())
+      live = [model("old"), model("active")]
+      await restored.refreshModels({ force: true })
+      expect(restored.getModels()[0].deprecated).toBeFalsy()
+      expect(restored.getModels()[0].contextLimit).toBe(128_000)
+      await restored.disposeAll()
+    } finally {
+      if (before === undefined) delete process.env.ANTIGRAVITY_ACP_PROFILE
+      else process.env.ANTIGRAVITY_ACP_PROFILE = before
+    }
+  })
+
   test("deduplicates live discovery and loads fresh catalog from storage cache", async () => {
     const liveModels: AcpDiscoveredModel[] = [
       {

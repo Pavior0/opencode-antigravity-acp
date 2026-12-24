@@ -74,6 +74,7 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export interface AcpDiscoveredModel {
+  readonly deprecated?: boolean
   readonly contextLimit?: number
   readonly id: string
   readonly name: string
@@ -377,6 +378,7 @@ export function resolveAcpModelTarget(
       thoughtLevel: variant || undefined,
     }
   }
+  if (found.deprecated) throw new Error(`Model ${baseModelId} is no longer advertised by agy. Refresh with /agy-reload or choose another model.`)
   if (variant) {
     const matched = found.variants.find((v) => v.id === variant)
     if (matched) {
