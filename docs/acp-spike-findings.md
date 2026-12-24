@@ -4,11 +4,11 @@ Follow the [release checklist](../AGENTS.md#every-agy-release). Append one entry
 
 ## 2026-12-24 · agy 1.6.4
 
-**Scope:** Local CLI metadata, simulated bridge tests and upstream review. Local checks: `AGY_BIN=/nonexistent/agy bun test` (199 passed), `bun run typecheck`, `bun run build` and `git diff --check`. No dedicated live ACP compatibility run. The last live version identified in this project's [README](../README.md#bundled-agy-agents) is 1.6.0.
+**Scope:** Local CLI metadata, simulated bridge tests and upstream review. Local checks: `AGY_BIN=/nonexistent/agy bun test` (204 passed), `bun run typecheck`, `bun run build` and `git diff --check`. No dedicated live ACP compatibility run. The last live version identified in this project's [README](../README.md#bundled-agy-agents) is 1.6.0.
 
 | Source | Audited revision |
 | --- | --- |
-| Local plugin | `0.2.2`, `f15917b..5916a64` |
+| Local plugin | `0.2.2`, `f15917b..890b426` |
 | OpenCode `dev` | [0c3831ef01…f42d8a81d8](https://github.com/anomalyco/opencode/compare/0c3831ef01...f42d8a81d8); audited tip `f42d8a81d8ea5dae011e3d0b71b0e7e48208dc5c` |
 | OpenCode `claude-agent` | Latest path commit `b61cf60b290b7bd2edd9b1c1668e9f4a3fbf9c36` |
 | `opencode-agy-auth` `main` | [1.6.4 evidence](https://github.com/anthonyhaussman/opencode-agy-auth/blob/907658b4aef81ca5c7129d2db8a956591ee09c43/docs/acp-spike-findings.md#re-check-on-agy-164); `24e3712..907658b`, audited tip `907658b4aef81ca5c7129d2db8a956591ee09c43` |
@@ -31,10 +31,11 @@ This first entry starts at the `claude-agent` commit cited in the external 1.6.3
 
 - **External:** `usage_update._meta.antigravity.turnUsage` remained present. The quota CLI reported `command.data.groups[].buckets[]` with `window`, `remaining_fraction` and optional `reset_time`. These are separate from billed token counts.
 - **Simulated:** A `381.5s` retry delay became 382 seconds; a second request after recreating the manager sent no prompt. A tool refresh on a warm session previously issued a second `session/new` after a 429. The regression test observed one failed refresh, no further setup and zero prompts; a follow-up request stayed blocked. Rolling five-hour warnings and a warning split after partial prose are covered.
+- **Simulated, review follow-up:** Tool cancellation survived both a disconnected MCP client and a rejected ACP prompt. A child resumed only after its previous worker finished disposal. Catalog changes and an overlapping context-limit update both survived reload. A split retry warning with a 2h 15m delay yielded 8,100 seconds; an inline quotation did not trip the breaker. A 401 preserved the stored session ID. Normal history checks still apply before resume.
 - **Pending local live checks:** Verify worker log markers, effective tools for both agents, HTTP MCP header/schema acceptance, `ask_question` sequencing, sibling denial, timeout timing and usage shapes on the actual target CLI. Use simulated errors for quota tests. Keep the existing compatibility claim until there is local evidence.
 
 ### OpenCode host review
 
 - [`b61cf60b29`](https://github.com/anomalyco/opencode/commit/b61cf60b29) tightened the Claude SDK server type assertion. Our relay uses Effect MCP.
-- [`29036a10c1`](https://github.com/anomalyco/opencode/commit/29036a10c1) refactored AI SDK language resolution and cached projected settings. The adapter still passes `toolChoice`, lowers tool media into a following user message, and maps `APICallError` through the provider error path. `packages/ai/src/provider-error.ts` had no changes in this range.
+- [`29036a10c1`](https://github.com/anomalyco/opencode/commit/29036a10c1) refactored AI SDK language resolution and cached projected settings. The adapter still passes `toolChoice`, lowers tool media into a following user message, and maps `APICallError` through the provider error path. The host always supplies a tools array, including when empty. A primary request missing that list grants no tools. `packages/ai/src/provider-error.ts` had no changes in this range.
 - No breaking change identified in these three paths. The reference project's 1.6.4 update changed its audit, release metadata and dependencies; there was no `src/acp` delta.
