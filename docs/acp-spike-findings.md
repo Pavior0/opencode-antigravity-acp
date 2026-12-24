@@ -4,11 +4,11 @@ Follow the [release checklist](../AGENTS.md#every-agy-release). Append one entry
 
 ## 2026-12-24 · agy 1.6.4
 
-**Scope:** Local CLI metadata, simulated bridge tests and upstream review. Local checks: `AGY_BIN=/nonexistent/agy bun test` (204 passed), `bun run typecheck`, `bun run build` and `git diff --check`. No dedicated live ACP compatibility run. The last live version identified in this project's [README](../README.md#bundled-agy-agents) is 1.6.0.
+**Scope:** Local CLI metadata, simulated bridge tests and upstream review. Local checks: `AGY_BIN=/nonexistent/agy bun test` (212 passed), `bun run typecheck`, `bun run build` and `git diff --check`. No dedicated live ACP compatibility run. The last live version identified in this project's [README](../README.md#bundled-agy-agents) is 1.6.0.
 
 | Source | Audited revision |
 | --- | --- |
-| Local plugin | `0.2.2`, `f15917b..890b426` |
+| Local plugin | `0.2.2`, `f15917b..ee7cad0` |
 | OpenCode `dev` | [0c3831ef01…f42d8a81d8](https://github.com/anomalyco/opencode/compare/0c3831ef01...f42d8a81d8); audited tip `f42d8a81d8ea5dae011e3d0b71b0e7e48208dc5c` |
 | OpenCode `claude-agent` | Latest path commit `b61cf60b290b7bd2edd9b1c1668e9f4a3fbf9c36` |
 | `opencode-agy-auth` `main` | [1.6.4 evidence](https://github.com/anthonyhaussman/opencode-agy-auth/blob/907658b4aef81ca5c7129d2db8a956591ee09c43/docs/acp-spike-findings.md#re-check-on-agy-164); `24e3712..907658b`, audited tip `907658b4aef81ca5c7129d2db8a956591ee09c43` |
@@ -25,12 +25,13 @@ This first entry starts at the `claude-agent` commit cited in the external 1.6.3
 
 - **Static:** `agy plugin validate ./agy-plugin` passed in an isolated home (two agents, no hooks, informational missing-logo notice). Both bundled agents declare `tools: []`; only `opencode-acp` enables MCP tools. Code Mode supplies the session's HTTP relay at runtime.
 - **External:** The reference main agent exposed `manage_task` alone without its bridge, plus `call_mcp_tool`, `list_resources` and `read_resource` with it. Its side agent exposed only `manage_task`. No `read_file` was reported. Rejecting the first of two parallel calls failed its sibling, executed zero bridge calls and ended the turn. A blocked call timed out 180.00 seconds after claim.
-- **Simulated:** The loopback relay checked session authorization. After a tool result with `toolChoice: none`, the list was empty. An aborted result cancelled the turn once; an ordinary failure remained a tool error. The plugin's 170-second soft timeout is a source setting, not a local measurement of the CLI limit.
+- **Simulated:** The loopback relay checked session authorization. After a tool result with `toolChoice: none`, the list was empty. An aborted result cancelled the turn once; an ordinary failure remained a tool error. With Effect's test clock, the bridge dispatched a tool after 60 ms. At 170 seconds it returned a soft reply for a dispatched call and an error for an undispatched call. This checks the bridge deadline only; the CLI limit remains external evidence.
 
 ### Usage, errors and remaining checks
 
 - **External:** `usage_update._meta.antigravity.turnUsage` remained present. The quota CLI reported `command.data.groups[].buckets[]` with `window`, `remaining_fraction` and optional `reset_time`. These are separate from billed token counts.
 - **Simulated:** A `381.5s` retry delay became 382 seconds; a second request after recreating the manager sent no prompt. A tool refresh on a warm session previously issued a second `session/new` after a 429. The regression test observed one failed refresh, no further setup and zero prompts; a follow-up request stayed blocked. Rolling five-hour warnings and a warning split after partial prose are covered.
+- **Simulated, Effect 4.1.0:** Reload during cooldown returned a declared `acp.cooldown` RPC failure without calling provider reload. Unload waited for delayed discovery and storage writes; a shorter cooldown could not replace a longer stored deadline. A new manager observed the cooldown and skipped discovery. Concurrent session refreshes shared one failure. Advancing the test clock five minutes retired an idle main worker; reuse or host background work cancelled retirement.
 - **Simulated, review follow-up:** Tool cancellation survived both a disconnected MCP client and a rejected ACP prompt. A child resumed only after its previous worker finished disposal. Catalog changes and an overlapping context-limit update both survived reload. A split retry warning with a 2h 15m delay yielded 8,100 seconds; an inline quotation did not trip the breaker. A 401 preserved the stored session ID. Normal history checks still apply before resume.
 - **Pending local live checks:** Verify worker log markers, effective tools for both agents, HTTP MCP header/schema acceptance, `ask_question` sequencing, sibling denial, timeout timing and usage shapes on the actual target CLI. Use simulated errors for quota tests. Keep the existing compatibility claim until there is local evidence.
 
