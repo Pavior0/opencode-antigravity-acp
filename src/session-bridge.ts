@@ -2878,340 +2878,340 @@ export class SessionBridgeManager {
         s.foregroundCount = 1
         try {
           // A quota-cancelled prompt resolves asynchronously server-side; don't
-        // fire a new prompt on the same live proc until the previous one has
-        // settled. `s.settlingPrompt` stays installed as the shared recovery
-        // barrier until the cancelled prompt settles OR the wedged proc is
-        // replaced (including storage cleanup) — it is never cleared before
-        // awaiting, so concurrent follow-ups all join the same barrier instead
-        // of racing past it. Bounded wait — a wedged proc is torn down instead.
-        // The wait is tied to the exact proc + startGeneration that owned the
-        // prompt: only that owner is disposed, and only if still current.
-        const settling = s.settlingPrompt
-        const settlingProc = s.proc
-        const settlingGeneration = s.startGeneration
-        if (settling) {
-          const hung = await Effect.runPromise(promptTimedOut(settling))
-          if (hung) {
-            if (
-              settlingProc &&
-              !settlingProc.isClosed &&
-              s.proc === settlingProc &&
-              s.startGeneration === settlingGeneration &&
-              s.settlingPrompt === settling
-            ) {
-              bridge.intentionallyDisposed.add(settlingProc)
-              bridge.activeProcs.delete(settlingProc)
-              s.proc = undefined
-              s.acpSessionId = undefined
-              // Drop cached model/mode targets so the replacement proc below
-              // is (re)configured instead of inheriting the wedged state.
-              s.lastModelId = undefined
-              s.lastModeApplied = undefined
-              s.lastError =
-                "Previous Antigravity prompt did not settle in time; started a fresh session."
-              // Await the removal so the replacement session below never
-              // resumes the wedged id, even if storage is slow.
-              await bridge.runStorageRemove(sessionID)
-              try {
-                await settlingProc.dispose()
-              } catch {}
-              // Replaced (including storage cleanup): release the barrier.
-              if (s.settlingPrompt === settling) s.settlingPrompt = undefined
+          // fire a new prompt on the same live proc until the previous one has
+          // settled. `s.settlingPrompt` stays installed as the shared recovery
+          // barrier until the cancelled prompt settles OR the wedged proc is
+          // replaced (including storage cleanup) — it is never cleared before
+          // awaiting, so concurrent follow-ups all join the same barrier instead
+          // of racing past it. Bounded wait — a wedged proc is torn down instead.
+          // The wait is tied to the exact proc + startGeneration that owned the
+          // prompt: only that owner is disposed, and only if still current.
+          const settling = s.settlingPrompt
+          const settlingProc = s.proc
+          const settlingGeneration = s.startGeneration
+          if (settling) {
+            const hung = await Effect.runPromise(promptTimedOut(settling))
+            if (hung) {
+              if (
+                settlingProc &&
+                !settlingProc.isClosed &&
+                s.proc === settlingProc &&
+                s.startGeneration === settlingGeneration &&
+                s.settlingPrompt === settling
+              ) {
+                bridge.intentionallyDisposed.add(settlingProc)
+                bridge.activeProcs.delete(settlingProc)
+                s.proc = undefined
+                s.acpSessionId = undefined
+                // Drop cached model/mode targets so the replacement proc below
+                // is (re)configured instead of inheriting the wedged state.
+                s.lastModelId = undefined
+                s.lastModeApplied = undefined
+                s.lastError =
+                  "Previous Antigravity prompt did not settle in time; started a fresh session."
+                // Await the removal so the replacement session below never
+                // resumes the wedged id, even if storage is slow.
+                await bridge.runStorageRemove(sessionID)
+                try {
+                  await settlingProc.dispose()
+                } catch {}
+                // Replaced (including storage cleanup): release the barrier.
+                if (s.settlingPrompt === settling) s.settlingPrompt = undefined
+              }
+            }
+            // Settled path: the tracked prompt clears `s.settlingPrompt` itself
+            // on settle; the barrier stays until it does, so a concurrent
+            // follow-up still joins it rather than racing past.
+          }
+
+          // The settling prompt may have tripped a pool breaker while we waited:
+          // recheck AFTER the barrier (and before ensureAcpSession) so the
+          // follow-up is blocked for that pool while unrelated pools proceed.
+          {
+            const postSettleCooldown = bridge.cooldownForModel(modelID)
+            if (postSettleCooldown) {
+              const secs = Math.ceil((postSettleCooldown.until - Date.now()) / 1000)
+              return {
+                stream: bridge.createImmediateTextStream(
+                  `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${postSettleCooldown.reason}) to protect your account from retry loops.`,
+                  "circuit_open",
+                ),
+              }
             }
           }
-          // Settled path: the tracked prompt clears `s.settlingPrompt` itself
-          // on settle; the barrier stays until it does, so a concurrent
-          // follow-up still joins it rather than racing past.
-        }
 
-        // The settling prompt may have tripped a pool breaker while we waited:
-        // recheck AFTER the barrier (and before ensureAcpSession) so the
-        // follow-up is blocked for that pool while unrelated pools proceed.
-        {
-          const postSettleCooldown = bridge.cooldownForModel(modelID)
-          if (postSettleCooldown) {
-            const secs = Math.ceil((postSettleCooldown.until - Date.now()) / 1000)
-            return {
-              stream: bridge.createImmediateTextStream(
-                `Antigravity ACP cooldown active (${secs}s remaining) after upstream API error (${postSettleCooldown.reason}) to protect your account from retry loops.`,
-                "circuit_open",
-              ),
-            }
+          // T3-Code-style create_with_handoff (v0.2.0): never hit a thread lock.
+          // Normal ACP-to-ACP flow (no unseen non-ACP turns) uses the raw thin
+          // prompt; switching back after normal-model turns starts a fresh agy
+          // session on the SAME live proc (no respawn/re-auth) and sends a
+          // plain-text-only handoff (no tool/reasoning replay).
+          const changedHistory = (s.proc?.restricted || s.proc?.supportsFork) && s.acpSessionId && !s.pendingPreambleSessionId &&
+            !await bridge.matchesHistory(sessionID, s.acpSessionId, s.cwd, s.codeModeEnabled, options.prompt, s.contextSnapshot?.agent)
+          const needsHandoff = changedHistory || hasUnseenNonAcpAssistantHistory(options.prompt)
+          const checkpoint = hdrs["x-opencode-request-kind"] === "primary"
+            ? options.providerOptions?.[ACP_PROVIDER_ID]?.antigravityCheckpoint : undefined
+          const checkpointKey = `antigravity-acp:applied-checkpoint:${sessionID}`
+          const applyCheckpoint = typeof checkpoint === "string" &&
+            !hasRunningBackgroundCommand(s) &&
+            checkpoint !== await Effect.runPromise(bridge.ctx.storage.get(checkpointKey))
+          if ((needsHandoff || applyCheckpoint) && !hasRunningBackgroundCommand(s)) {
+            await bridge.softResetForHandoff(sessionID)
           }
-        }
 
-        // T3-Code-style create_with_handoff (v0.2.0): never hit a thread lock.
-        // Normal ACP-to-ACP flow (no unseen non-ACP turns) uses the raw thin
-        // prompt; switching back after normal-model turns starts a fresh agy
-        // session on the SAME live proc (no respawn/re-auth) and sends a
-        // plain-text-only handoff (no tool/reasoning replay).
-        const changedHistory = (s.proc?.restricted || s.proc?.supportsFork) && s.acpSessionId && !s.pendingPreambleSessionId &&
-          !await bridge.matchesHistory(sessionID, s.acpSessionId, s.cwd, s.codeModeEnabled, options.prompt, s.contextSnapshot?.agent)
-        const needsHandoff = changedHistory || hasUnseenNonAcpAssistantHistory(options.prompt)
-        const checkpoint = hdrs["x-opencode-request-kind"] === "primary"
-          ? options.providerOptions?.[ACP_PROVIDER_ID]?.antigravityCheckpoint : undefined
-        const checkpointKey = `antigravity-acp:applied-checkpoint:${sessionID}`
-        const applyCheckpoint = typeof checkpoint === "string" &&
-          !hasRunningBackgroundCommand(s) &&
-          checkpoint !== await Effect.runPromise(bridge.ctx.storage.get(checkpointKey))
-        if ((needsHandoff || applyCheckpoint) && !hasRunningBackgroundCommand(s)) {
-          await bridge.softResetForHandoff(sessionID)
-        }
+          const guidance = readCodeModeGuidance(options)
 
-        const guidance = readCodeModeGuidance(options)
-
-        // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
-        const resumeFailedResponse = (err: unknown) => {
-          if (!(err instanceof AcpResumeFailedError)) return undefined
-          const failure = acpFailure(err.cause)
-          if (failure) bridge.recordFailure(failure, modelID)
-          const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
-          s.lastError = msg
-          bridge.notifyChanged(sessionID)
-          return { stream: bridge.createImmediateTextStream(msg, "resume_failed") }
-        }
-
-        let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
-        try {
-          ensured = await bridge.ensureAcpSession(s, { guidance, prompt: options.prompt, skipFork: !!applyCheckpoint })
-        } catch (err) {
-          if (err instanceof PluginDisposedError || bridge.disposed) {
-            return {
-              stream: bridge.createImmediateTextStream(
-                "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
-                "plugin_disposed",
-              ),
-            }
-          }
-          if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            const msg = err instanceof Error ? err.message : String(err)
+          // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
+          const resumeFailedResponse = (err: unknown) => {
+            if (!(err instanceof AcpResumeFailedError)) return undefined
+            const failure = acpFailure(err.cause)
+            if (failure) bridge.recordFailure(failure, modelID)
+            const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
             s.lastError = msg
             bridge.notifyChanged(sessionID)
-            return {
-              stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
-            }
+            return { stream: bridge.createImmediateTextStream(msg, "resume_failed") }
           }
-          const failed = resumeFailedResponse(err)
-          if (failed) return failed
-          throw err
-        }
-        let { proc, acpSessionId, freshSession } = ensured
-        if (freshSession) s.pendingFreshHandoff = true
-        let ensuredGeneration = s.startGeneration
 
-        // Apply model + thinking level target
-        const target = resolveAcpModelTarget(bridge.cache.models ?? bridge.catalog, modelID, variant)
-        const applyModelTarget = async (): Promise<void> => {
-          if (s.lastModelId !== target.acpModelId) {
-            try {
-              await selectModel(proc, acpSessionId, target)
-            } catch (error) {
-              s.lastModelId = undefined
-              throw error
-            }
-            s.lastModelId = target.acpModelId
-          }
-        }
-        await applyModelTarget()
-
-        // A resetSession landing during setModel disposes `proc` and clears the
-        // session: revalidate BEFORE installing s.activeTurn or calling
-        // proc.prompt. If the session moved on, retry setup with the current
-        // session rather than prompting a disposed process. Empty session
-        // slots (test-injected ensure stubs that return without installing)
-        // are not stale — only a generation bump or a *different* installed
-        // proc/id indicates a reset raced us.
-        const isStaleInstall = (): boolean =>
-          s.startGeneration !== ensuredGeneration ||
-          (s.proc !== undefined && s.proc !== proc) ||
-          (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
-        if (isStaleInstall()) {
-          let retry: Awaited<ReturnType<typeof bridge.ensureAcpSession>>
+          let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
           try {
-            retry = await bridge.ensureAcpSession(s, { guidance, prompt: options.prompt, skipFork: !!applyCheckpoint })
+            ensured = await bridge.ensureAcpSession(s, { guidance, prompt: options.prompt, skipFork: !!applyCheckpoint })
           } catch (err) {
+            if (err instanceof PluginDisposedError || bridge.disposed) {
+              return {
+                stream: bridge.createImmediateTextStream(
+                  "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+                  "plugin_disposed",
+                ),
+              }
+            }
+            if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
+              const msg = err instanceof Error ? err.message : String(err)
+              s.lastError = msg
+              bridge.notifyChanged(sessionID)
+              return {
+                stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
+              }
+            }
             const failed = resumeFailedResponse(err)
             if (failed) return failed
             throw err
           }
-          proc = retry.proc
-          acpSessionId = retry.acpSessionId
-          freshSession = freshSession || retry.freshSession
-          if (retry.freshSession) s.pendingFreshHandoff = true
-          ensuredGeneration = s.startGeneration
+          let { proc, acpSessionId, freshSession } = ensured
+          if (freshSession) s.pendingFreshHandoff = true
+          let ensuredGeneration = s.startGeneration
+
+          // Apply model + thinking level target
+          const target = resolveAcpModelTarget(bridge.cache.models ?? bridge.catalog, modelID, variant)
+          const applyModelTarget = async (): Promise<void> => {
+            if (s.lastModelId !== target.acpModelId) {
+              try {
+                await selectModel(proc, acpSessionId, target)
+              } catch (error) {
+                s.lastModelId = undefined
+                throw error
+              }
+              s.lastModelId = target.acpModelId
+            }
+          }
           await applyModelTarget()
+
+          // A resetSession landing during setModel disposes `proc` and clears the
+          // session: revalidate BEFORE installing s.activeTurn or calling
+          // proc.prompt. If the session moved on, retry setup with the current
+          // session rather than prompting a disposed process. Empty session
+          // slots (test-injected ensure stubs that return without installing)
+          // are not stale — only a generation bump or a *different* installed
+          // proc/id indicates a reset raced us.
+          const isStaleInstall = (): boolean =>
+            s.startGeneration !== ensuredGeneration ||
+            (s.proc !== undefined && s.proc !== proc) ||
+            (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
           if (isStaleInstall()) {
-            throw new StaleAcpStartError()
+            let retry: Awaited<ReturnType<typeof bridge.ensureAcpSession>>
+            try {
+              retry = await bridge.ensureAcpSession(s, { guidance, prompt: options.prompt, skipFork: !!applyCheckpoint })
+            } catch (err) {
+              const failed = resumeFailedResponse(err)
+              if (failed) return failed
+              throw err
+            }
+            proc = retry.proc
+            acpSessionId = retry.acpSessionId
+            freshSession = freshSession || retry.freshSession
+            if (retry.freshSession) s.pendingFreshHandoff = true
+            ensuredGeneration = s.startGeneration
+            await applyModelTarget()
+            if (isStaleInstall()) {
+              throw new StaleAcpStartError()
+            }
           }
-        }
 
-        // T3-Code-style create_with_handoff: plain-text-only history when
-        // switching back after normal-model turns, else raw thin prompt.
-        // Zero outer system prompt, zero tool schemas, zero tool/reasoning replay.
-        // Fallback: if session/resume failed on an existing ACP thread, the fresh
-        // session/new owns no history — hand off prior turns as plain text so the
-        // earlier conversation isn't silently lost. Brand-new conversations (a
-        // single user turn, nothing prior) stay on the raw thin prompt.
-        // pendingFreshHandoff covers the warm path: the fresh install happened
-        // in an earlier call, so this turn consumes the flag to restore history.
-        const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
-        const hadPendingFresh = s.pendingFreshHandoff === true
-        // A cancelled setup can leave a fresh session installed without its
-        // first prompt. On retry pendingFreshHandoff still triggers the handoff.
-        const hadFreshStart = freshSession || hadPendingFresh
-        if (hadPendingFresh && !freshSession) {
-          // Warm-installed fresh session deferred its storage write: persist
-          // on its first real turn.
-          await bridge.runStorageSet(sessionID, acpSessionId, s.installedAppendKey)
-        }
-        options.abortSignal?.throwIfAborted()
-        if (isStaleInstall()) throw new StaleAcpStartError()
-        const promptBlocks = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
-          ? options.prompt.at(-1)?.role === "user"
-            ? [...compactionPrompt(options.prompt.slice(0, userBatchStart(options.prompt))), ...buildThinAcpPromptBlocks(options.prompt)]
-            : compactionPrompt(options.prompt)
-          : needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-            : buildThinAcpPromptBlocks(options.prompt)
-
-        const updates = guidance && s.codeModeEnabled ? readCatalogUpdates(options) : []
-        const currentKey = guidance && s.codeModeEnabled ? appendKeyFor(proc, guidance) : undefined
-        const guidanceChanged = currentKey !== undefined && currentKey !== s.installedAppendKey
-        const delivered = s.deliveredCatalogUpdate
-        const lastIndex = delivered?.sessionId === acpSessionId ? updates.findIndex((update) => update.id === delivered.id) : -1
-        const newUpdates = updates.slice(lastIndex + 1)
-        if (newUpdates.length) {
-          promptBlocks.unshift({ type: "text", text: newUpdates.map((update) => update.text).join("\n\n") })
-        }
-
-        if (guidanceChanged && guidance) {
-          const changed = guidanceDelta(s.installedAppendKey, currentKey, guidance, proc)
-          if (changed.length) promptBlocks.unshift({ type: "text", text: changed.join("\n\n") })
-        }
-
-        if (proc.supportsFork || proc.restricted) {
-          await Effect.runPromise(bridge.ctx.storage.remove(HISTORY_PREFIX + sessionID))
+          // T3-Code-style create_with_handoff: plain-text-only history when
+          // switching back after normal-model turns, else raw thin prompt.
+          // Zero outer system prompt, zero tool schemas, zero tool/reasoning replay.
+          // Fallback: if session/resume failed on an existing ACP thread, the fresh
+          // session/new owns no history — hand off prior turns as plain text so the
+          // earlier conversation isn't silently lost. Brand-new conversations (a
+          // single user turn, nothing prior) stay on the raw thin prompt.
+          // pendingFreshHandoff covers the warm path: the fresh install happened
+          // in an earlier call, so this turn consumes the flag to restore history.
+          const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
+          const hadPendingFresh = s.pendingFreshHandoff === true
+          // A cancelled setup can leave a fresh session installed without its
+          // first prompt. On retry pendingFreshHandoff still triggers the handoff.
+          const hadFreshStart = freshSession || hadPendingFresh
+          if (hadPendingFresh && !freshSession) {
+            // Warm-installed fresh session deferred its storage write: persist
+            // on its first real turn.
+            await bridge.runStorageSet(sessionID, acpSessionId, s.installedAppendKey)
+          }
           options.abortSignal?.throwIfAborted()
-          if (isStaleInstall() || bridge.disposed) throw new StaleAcpStartError()
-        }
-        const agent = s.contextSnapshot?.agent
-        const turn: ActiveTurn = {
-          startedAt: Date.now(),
-          history: proc.supportsFork || proc.restricted ? options.prompt : undefined,
-          bufferedParts: [],
-          partSeq: 0,
-          activeNativeTools: new Map(),
-          relayedUpdateIds: new Set(),
-          pendingMcpCalls: new Map(),
-          dispatchedCallIds: new Set(),
-          promptSettled: false,
-        }
-        s.activeTurn = turn
-        bridge.notifyChanged(sessionID)
+          if (isStaleInstall()) throw new StaleAcpStartError()
+          const promptBlocks = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
+            ? options.prompt.at(-1)?.role === "user"
+              ? [...compactionPrompt(options.prompt.slice(0, userBatchStart(options.prompt))), ...buildThinAcpPromptBlocks(options.prompt)]
+              : compactionPrompt(options.prompt)
+            : needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+              ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
+              : buildThinAcpPromptBlocks(options.prompt)
 
-        const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
-          if (options.abortSignal?.aborted) return
-          s.pendingFreshHandoff = undefined
-          // Consumed here but persisted only after the prompt settles
-          // successfully: a failed first prompt retries with the preamble.
-          let consumedPreambleSessionId: string | undefined
-          if (s.pendingPreambleSessionId === acpSessionId) {
-            consumedPreambleSessionId = acpSessionId
-            s.pendingPreambleSessionId = undefined
-            const preamble = bridge.readPreamble(s.sessionID, s.cwd)
-            if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
+          const updates = guidance && s.codeModeEnabled ? readCatalogUpdates(options) : []
+          const currentKey = guidance && s.codeModeEnabled ? appendKeyFor(proc, guidance) : undefined
+          const guidanceChanged = currentKey !== undefined && currentKey !== s.installedAppendKey
+          const delivered = s.deliveredCatalogUpdate
+          const lastIndex = delivered?.sessionId === acpSessionId ? updates.findIndex((update) => update.id === delivered.id) : -1
+          const newUpdates = updates.slice(lastIndex + 1)
+          if (newUpdates.length) {
+            promptBlocks.unshift({ type: "text", text: newUpdates.map((update) => update.text).join("\n\n") })
           }
-          let latestPrompt: Promise<AcpPromptResult> | undefined
-          const dispatch = (blocks: AcpContentBlock[]) => {
-            turn.promptSettled = false
-            turn.promptResult = undefined
-            const sent = proc.prompt(acpSessionId, blocks)
-            const pending = latestPrompt ? Promise.all([latestPrompt, sent]).then(combinePrompts) : sent
-            latestPrompt = pending
-            // Track the in-flight prompt so a follow-up turn waits for a
-            // cancelled prompt to settle server-side before sending a new one
-            // on the same live proc. Never rejects; clears itself on settle.
-            const tracked = Promise.allSettled([s.settlingPrompt, sent]).then(() => {
-              if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
-            })
-            s.settlingPrompt = tracked
-            pending
-              .then(async (res) => {
-                if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
-                const trailing = warningChunk(turn.errorTail ?? "", "\n").failure
-                if (trailing) return bridge.haltTurn(s, turn, trailing)
-                turn.errorTail = undefined
-                turn.promptSettled = true
-                s.lastError = null
-                bridge.tasks.cancel(turn)
-                for (const [id, call] of turn.pendingMcpCalls) {
-                  if (call.emittedToOpenCode || call.userQuestion) continue
-                  turn.pendingMcpCalls.delete(id)
-                  try { call.abortCleanup?.() } catch {}
-                  call.abortCleanup = undefined
-                  if (!call.resolved) {
-                    call.resolved = true
-                    call.resolve({
-                      content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
-                      isError: true,
-                    })
+
+          if (guidanceChanged && guidance) {
+            const changed = guidanceDelta(s.installedAppendKey, currentKey, guidance, proc)
+            if (changed.length) promptBlocks.unshift({ type: "text", text: changed.join("\n\n") })
+          }
+
+          if (proc.supportsFork || proc.restricted) {
+            await Effect.runPromise(bridge.ctx.storage.remove(HISTORY_PREFIX + sessionID))
+            options.abortSignal?.throwIfAborted()
+            if (isStaleInstall() || bridge.disposed) throw new StaleAcpStartError()
+          }
+          const agent = s.contextSnapshot?.agent
+          const turn: ActiveTurn = {
+            startedAt: Date.now(),
+            history: proc.supportsFork || proc.restricted ? options.prompt : undefined,
+            bufferedParts: [],
+            partSeq: 0,
+            activeNativeTools: new Map(),
+            relayedUpdateIds: new Set(),
+            pendingMcpCalls: new Map(),
+            dispatchedCallIds: new Set(),
+            promptSettled: false,
+          }
+          s.activeTurn = turn
+          bridge.notifyChanged(sessionID)
+
+          const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
+            if (options.abortSignal?.aborted) return
+            s.pendingFreshHandoff = undefined
+            // Consumed here but persisted only after the prompt settles
+            // successfully: a failed first prompt retries with the preamble.
+            let consumedPreambleSessionId: string | undefined
+            if (s.pendingPreambleSessionId === acpSessionId) {
+              consumedPreambleSessionId = acpSessionId
+              s.pendingPreambleSessionId = undefined
+              const preamble = bridge.readPreamble(s.sessionID, s.cwd)
+              if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
+            }
+            let latestPrompt: Promise<AcpPromptResult> | undefined
+            const dispatch = (blocks: AcpContentBlock[]) => {
+              turn.promptSettled = false
+              turn.promptResult = undefined
+              const sent = proc.prompt(acpSessionId, blocks)
+              const pending = latestPrompt ? Promise.all([latestPrompt, sent]).then(combinePrompts) : sent
+              latestPrompt = pending
+              // Track the in-flight prompt so a follow-up turn waits for a
+              // cancelled prompt to settle server-side before sending a new one
+              // on the same live proc. Never rejects; clears itself on settle.
+              const tracked = Promise.allSettled([s.settlingPrompt, sent]).then(() => {
+                if (s.settlingPrompt === tracked) s.settlingPrompt = undefined
+              })
+              s.settlingPrompt = tracked
+              pending
+                .then(async (res) => {
+                  if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                  const trailing = warningChunk(turn.errorTail ?? "", "\n").failure
+                  if (trailing) return bridge.haltTurn(s, turn, trailing)
+                  turn.errorTail = undefined
+                  turn.promptSettled = true
+                  s.lastError = null
+                  bridge.tasks.cancel(turn)
+                  for (const [id, call] of turn.pendingMcpCalls) {
+                    if (call.emittedToOpenCode || call.userQuestion) continue
+                    turn.pendingMcpCalls.delete(id)
+                    try { call.abortCleanup?.() } catch {}
+                    call.abortCleanup = undefined
+                    if (!call.resolved) {
+                      call.resolved = true
+                      call.resolve({
+                        content: [{ type: "text", text: "Turn ended before OpenCode tool dispatch." }],
+                        isError: true,
+                      })
+                    }
                   }
-                }
-                if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
-                  void bridge.runPreambleDeliveredSet(sessionID, consumedPreambleSessionId)
-                }
-                if (guidanceChanged && s.activeTurn === turn && res.stopReason !== "cancelled") {
-                  s.installedAppendKey = currentKey
-                  await bridge.runStorageSet(sessionID, acpSessionId, currentKey)
-                  if (s.activeTurn !== turn || bridge.disposed) return
-                }
-                if (applyCheckpoint && s.activeTurn === turn && res.stopReason !== "cancelled") {
-                  await Effect.runPromise(bridge.ctx.storage.set(checkpointKey, checkpoint).pipe(Effect.ignore))
-                  if (s.activeTurn !== turn || bridge.disposed) return
-                }
-                const latest = newUpdates.at(-1)
-                if (latest && s.activeTurn === turn && res.stopReason !== "cancelled") {
-                  const cursor = { sessionId: acpSessionId, id: latest.id }
-                  s.deliveredCatalogUpdate = cursor
-                  await Effect.runPromise(bridge.ctx.storage.set(`${CATALOG_CURSOR_KEY_PREFIX}${sessionID}`, cursor)
-                    .pipe(Effect.ignore))
-                  if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
-                }
-                if (latestPrompt !== pending) return
-                if (s.activeTurn === turn && turn.history && turn.reply && res.stopReason === "end_turn" && !turn.dispatchedCallIds.size) {
-                  const digest = historyDigest(s.cwd, s.codeModeEnabled, turn.history, agent, turn.reply)
-                  await Effect.runPromise(bridge.ctx.storage.set(HISTORY_PREFIX + sessionID, acpSessionId + ":" + digest).pipe(Effect.ignore))
-                  if (s.activeTurn !== turn || bridge.disposed) return
-                }
-                // A tool continuation can arrive while storage is pending. Only publish the result once it can finish the turn.
-                if (latestPrompt !== pending) return
-                turn.promptResult = res
-                if (turn.dispatchedCallIds.size === 0 && turn.controller) {
-                  bridge.finalizeTurnStop(s, turn)
-                }
-              })
-              .catch((err) => {
-                if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
-                if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
-                  // The first prompt never settled on a live session: re-arm so
-                  // the retry still carries the preamble.
-                  s.pendingPreambleSessionId = consumedPreambleSessionId
-                }
-                const error = err instanceof Error ? err : new Error(String(err))
+                  if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
+                    void bridge.runPreambleDeliveredSet(sessionID, consumedPreambleSessionId)
+                  }
+                  if (guidanceChanged && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                    s.installedAppendKey = currentKey
+                    await bridge.runStorageSet(sessionID, acpSessionId, currentKey)
+                    if (s.activeTurn !== turn || bridge.disposed) return
+                  }
+                  if (applyCheckpoint && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                    await Effect.runPromise(bridge.ctx.storage.set(checkpointKey, checkpoint).pipe(Effect.ignore))
+                    if (s.activeTurn !== turn || bridge.disposed) return
+                  }
+                  const latest = newUpdates.at(-1)
+                  if (latest && s.activeTurn === turn && res.stopReason !== "cancelled") {
+                    const cursor = { sessionId: acpSessionId, id: latest.id }
+                    s.deliveredCatalogUpdate = cursor
+                    await Effect.runPromise(bridge.ctx.storage.set(`${CATALOG_CURSOR_KEY_PREFIX}${sessionID}`, cursor)
+                      .pipe(Effect.ignore))
+                    if (s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                  }
+                  if (latestPrompt !== pending) return
+                  if (s.activeTurn === turn && turn.history && turn.reply && res.stopReason === "end_turn" && !turn.dispatchedCallIds.size) {
+                    const digest = historyDigest(s.cwd, s.codeModeEnabled, turn.history, agent, turn.reply)
+                    await Effect.runPromise(bridge.ctx.storage.set(HISTORY_PREFIX + sessionID, acpSessionId + ":" + digest).pipe(Effect.ignore))
+                    if (s.activeTurn !== turn || bridge.disposed) return
+                  }
+                  // A tool continuation can arrive while storage is pending. Only publish the result once it can finish the turn.
+                  if (latestPrompt !== pending) return
+                  turn.promptResult = res
+                  if (turn.dispatchedCallIds.size === 0 && turn.controller) {
+                    bridge.finalizeTurnStop(s, turn)
+                  }
+                })
+                .catch((err) => {
+                  if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                  if (consumedPreambleSessionId !== undefined && s.acpSessionId === consumedPreambleSessionId) {
+                    // The first prompt never settled on a live session: re-arm so
+                    // the retry still carries the preamble.
+                    s.pendingPreambleSessionId = consumedPreambleSessionId
+                  }
+                  const error = err instanceof Error ? err : new Error(String(err))
 
-                const failure = acpFailure(error)
-                if (failure) return bridge.haltTurn(s, turn, failure)
+                  const failure = acpFailure(error)
+                  if (failure) return bridge.haltTurn(s, turn, failure)
 
-                if (s.settlingPrompt === tracked && !proc.isClosed) proc.notifyCancel(acpSessionId)
-                bridge.failTurn(s, turn, error)
-                bridge.notifyChanged(sessionID)
-              })
-          }
-          turn.steer = dispatch
-          dispatch(promptBlocks)
-        })
+                  if (s.settlingPrompt === tracked && !proc.isClosed) proc.notifyCancel(acpSessionId)
+                  bridge.failTurn(s, turn, error)
+                  bridge.notifyChanged(sessionID)
+                })
+            }
+            turn.steer = dispatch
+            dispatch(promptBlocks)
+          })
 
-        return { stream }
+          return { stream }
         } catch (error) {
           const failure = acpFailure(error)
           if (!failure) throw error
