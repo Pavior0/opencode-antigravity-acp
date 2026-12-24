@@ -1,6 +1,12 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { createHash } from "node:crypto"
 import { resolveAcpAuthMethod } from "./acp-client.js"
+import { isToolMedia } from "./history-sanitizer.js"
+
+function sortedKeys(_key: string, value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+}
 
 export function historyDigest(cwd: string, codeMode: boolean, prompt: LanguageModelV3Prompt, agent?: string, reply?: string) {
   const hash = createHash("sha256")
@@ -10,21 +16,34 @@ export function historyDigest(cwd: string, codeMode: boolean, prompt: LanguageMo
     : method === "agent-platform" ? [env.GOOGLE_CLOUD_PROJECT, env.GOOGLE_CLOUD_LOCATION, env.GOOGLE_APPLICATION_CREDENTIALS]
     : env.HOME ?? env.USERPROFILE
   hash.update(JSON.stringify([cwd, codeMode ? "opencode-acp:isolated" : "pure", agent, method, identity]))
-  for (const message of prompt) {
+  const messages: LanguageModelV3Prompt = reply === undefined ? prompt :
+    [...prompt, { role: "assistant", content: [{ type: "text", text: reply }] }]
+  for (const [index, message] of messages.entries()) {
     if (message.role === "system") continue
+    const parts: unknown[] = []
+    let text = ""
+    function flush() {
+      if (text) parts.push(["text", text])
+      text = ""
+    }
     for (const part of message.content) {
       if (part.type === "reasoning") continue
       if (part.type === "text") {
-        if (part.text.trim()) hash.update(JSON.stringify([message.role, part.text.trim()]))
-      } else if (part.type === "file") {
-        hash.update(JSON.stringify([message.role, part.filename, part.mediaType, part.data]))
+        text += part.text
+        continue
+      }
+      flush()
+      if (part.type === "file") {
+        const data = part.data instanceof Uint8Array ? Buffer.from(part.data).toString("base64") : part.data
+        parts.push(["file", part.filename, part.mediaType, data])
       } else if (part.type === "tool-call") {
-        hash.update(JSON.stringify([part.type, part.toolCallId, part.toolName, part.input]))
+        parts.push([part.type, part.toolCallId, part.toolName, part.input])
       } else if (part.type === "tool-result") {
-        hash.update(JSON.stringify([part.type, part.toolCallId, part.toolName, part.output]))
+        parts.push([part.type, part.toolCallId, part.toolName, part.output])
       }
     }
+    flush()
+    if (parts.length) hash.update(JSON.stringify([isToolMedia(messages, index) ? "tool" : message.role, parts], sortedKeys))
   }
-  if (reply?.trim()) hash.update(JSON.stringify(["assistant", reply.trim()]))
   return hash.digest("hex")
 }

@@ -24,6 +24,7 @@ import {
   UNSAFE_INTERNAL_SIGNATURE,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  compactionPrompt,
   extractSafeAcpContext,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
@@ -32,6 +33,7 @@ import {
   sanitizeForNonAcpModel,
   stripUnsafeInternalLines,
 } from "../src/history-sanitizer.js"
+import { historyDigest } from "../src/session-history.js"
 import plugin from "../src/index.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
 import { elicitationToQuestions, parseQuestionToolAnswers } from "../src/question-bridge.js"
@@ -302,7 +304,9 @@ describe("SessionBridgeManager native ACP tool results", () => {
       } as any),
     })
     const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
-    const reply = { role: "assistant" as const, content: [{ type: "text" as const, text: "saved" }],
+    const reply = { role: "assistant" as const, content: [
+      { type: "text" as const, text: "sa" }, { type: "reasoning" as const, text: "hidden" }, { type: "text" as const, text: "ved" },
+    ],
       providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }
     const lm = bridge.createLanguageModel("gemini-4-hydrogen")
     try {
@@ -917,6 +921,34 @@ describe("Model catalog & family visibility", () => {
 })
 
 describe("History sanitizer & cross-model context handoff", () => {
+  test("history follows visible content across reasoning splits and reordered arguments", () => {
+    const digest = (content: any[]) => historyDigest(".", true, [{ role: "assistant", content }])
+    const text = (text: string) => ({ type: "text", text })
+    const split = [text("hello "), { type: "reasoning", text: "thinking" }, text("world")]
+    expect(digest(split)).toBe(historyDigest(".", true, [], undefined, "hello world"))
+    expect(digest(split)).not.toBe(digest([text("hello"), text("world")]))
+    const call = (input: object) => ({ type: "tool-call", toolName: "read", toolCallId: "a", input })
+    expect(digest([call({ nested: { a: 1, b: 2 } })])).toBe(digest([call({ nested: { b: 2, a: 1 } })]))
+    expect(digest([text("a"), call({}), text("b")])).not.toBe(digest([text("ab"), call({})]))
+  })
+
+  test("keeps lowered tool media out of human steering and handoff, including after a restart", () => {
+    const label = "Attached media from tool result:"
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const media = { role: "user" as const, content: [...user(label).content,
+      { type: "file" as const, mediaType: "image/png", filename: "screen.png", data: "iVBORw0KGgo=" }] }
+    const tool = { role: "tool" as const, content: [{
+      type: "tool-result" as const, toolName: "execute", toolCallId: "id", output: { type: "text" as const, value: "ok" },
+    }] }
+    const prompt = [tool, media, user("one"), user("two")]
+    expect(buildThinAcpPromptBlocks(prompt)).toEqual([...user("one").content, ...user("two").content])
+    expect(buildTextOnlyHandoffPromptBlocks(prompt)).toEqual(buildThinAcpPromptBlocks(prompt))
+    expect(compactionPrompt(prompt)[1].text).toStartWith("[TOOL]:")
+    expect(compactionPrompt(prompt)[1].text).toContain("screen.png")
+    expect(buildThinAcpPromptBlocks([media])[0].text).toBe(label)
+    expect(buildThinAcpPromptBlocks([tool, { ...media, content: [...media.content, ...user("keep").content] }]).at(-1)?.text).toBe("keep")
+  })
+
   test("extractSafeAcpContext strips opencode internal signatures and keeps safe context", () => {
     const safeCtx = extractSafeAcpContext([
       {

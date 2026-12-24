@@ -332,9 +332,9 @@ export function extractToolResultsFromPrompt(
   return results
 }
 
-export function mcpFileContent(mime: string, data: string): McpResultContent {
+export function mcpFileContent(mime: string, data: string, filename?: string): McpResultContent {
   const bytes = mime.startsWith("image/") ? fileDataToBase64(data) : undefined
-  return bytes ? { type: "image", mimeType: mime, data: bytes } : { type: "text", text: `[Attachment ${mime}]` }
+  return bytes ? { type: "image", mimeType: mime, data: bytes } : { type: "text", text: `[Attachment ${mime}${filename ? `: ${filename}` : ""}]` }
 }
 
 function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
@@ -391,7 +391,7 @@ function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
   })
 }
 
-function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
+function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number], toolMedia = false): string {
   if (msg.role === "system") return ""
   const chunks: string[] = []
   for (const part of msg.content) {
@@ -409,13 +409,13 @@ function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
     }
   }
   if (chunks.length === 0) return ""
-  return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
+  return `[${toolMedia ? "TOOL" : msg.role.toUpperCase()}]: ${chunks.join("\n")}`
 }
 
 export function compactionPrompt(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
-  return prompt.flatMap(message => {
+  return prompt.flatMap((message, index) => {
     if (message.role === "system") return []
-    const text = stripInternalOpencodeNamespace(formatMessageForCatchUp(message))
+    const text = stripInternalOpencodeNamespace(formatMessageForCatchUp(message, isToolMedia(prompt, index)))
     return text ? [{ type: "text", text }] : []
   })
 }
@@ -536,7 +536,7 @@ export function buildAcpPromptBlocks(
 
   // Last user message is the active turn trigger; everything in `unseen` before it came from other models
   let lastUserIdx = unseen.length - 1
-  while (lastUserIdx >= 0 && unseen[lastUserIdx].role !== "user") {
+  while (lastUserIdx >= 0 && (unseen[lastUserIdx].role !== "user" || isToolMedia(unseen, lastUserIdx))) {
     lastUserIdx--
   }
 
@@ -544,7 +544,7 @@ export function buildAcpPromptBlocks(
   const currentUserMsg = lastUserIdx >= 0 ? unseen[lastUserIdx] : undefined
 
   const blocks: AcpContentBlock[] = []
-  const catchUpLines = priorMsgs.map(formatMessageForCatchUp).filter(Boolean)
+  const catchUpLines = priorMsgs.map((message, index) => formatMessageForCatchUp(message, isToolMedia(priorMsgs, index))).filter(Boolean)
   if (catchUpLines.length > 0) {
     blocks.push({
       type: "text",
@@ -578,9 +578,17 @@ export function buildAcpPromptBlocks(
   return blocks
 }
 
+export function isToolMedia(prompt: LanguageModelV3Prompt, index: number) {
+  const message = prompt[index]
+  if (prompt[index - 1]?.role !== "tool" || message?.role !== "user") return false
+  const [first, ...files] = message.content
+  return first?.type === "text" && first.text === "Attached media from tool result:" &&
+    files.length > 0 && files.every(part => part.type === "file")
+}
+
 export function userBatchStart(prompt: LanguageModelV3Prompt) {
   let start = prompt.length
-  while (start > 0 && prompt[start - 1].role === "user") start--
+  while (start > 0 && prompt[start - 1].role === "user" && !isToolMedia(prompt, start - 1)) start--
   return start
 }
 
@@ -720,7 +728,8 @@ export function buildTextOnlyHandoffPromptBlocks(
   const priorMsgs = nonSystem.slice(0, userBatchStart(nonSystem))
 
   const lines: string[] = []
-  for (const msg of priorMsgs) {
+  for (const [index, msg] of priorMsgs.entries()) {
+    if (isToolMedia(priorMsgs, index)) continue
     if (msg.role !== "user" && msg.role !== "assistant") continue
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.

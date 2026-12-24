@@ -727,9 +727,9 @@ export class SessionBridgeManager {
         const call = turn.pendingMcpCalls.get(part.id)
         if (!call) continue
         if (part.result.type === "error") call.hostError = isToolAbort(part.result.value) ? "aborted" : "failed"
-        if (part.result.type === "content" && part.result.value.some(item => item.type === "file" && item.mime.startsWith("image/"))) {
+        if (part.result.type === "content" && part.result.value.some(item => item.type === "file")) {
           call.hostContent = part.result.value.map(item =>
-            item.type === "file" ? mcpFileContent(item.mime, item.uri) : item,
+            item.type === "file" ? mcpFileContent(item.mime, item.uri, item.name) : item,
           )
         }
       }
@@ -1456,7 +1456,7 @@ export class SessionBridgeManager {
   }
 
   private async matchesHistory(sessionID: string, nativeID: string, cwd: string, codeMode: boolean, prompt?: LanguageModelV3Prompt, agent?: string) {
-    if (!prompt || prompt.at(-1)?.role !== "user" || !prompt.some(m => m.role === "assistant") || hasUnseenNonAcpAssistantHistory(prompt)) return false
+    if (!prompt || userBatchStart(prompt) === prompt.length || !prompt.some(m => m.role === "assistant") || hasUnseenNonAcpAssistantHistory(prompt)) return false
     const saved = await Effect.runPromise(this.ctx.storage.get(HISTORY_PREFIX + sessionID).pipe(Effect.orElseSucceed(() => undefined)))
     return saved === nativeID + ":" + historyDigest(cwd, codeMode, prompt.slice(0, userBatchStart(prompt)), agent)
   }
@@ -2946,11 +2946,7 @@ export class SessionBridgeManager {
             }
             options.abortSignal?.throwIfAborted()
           } else if (matchedResults.size) {
-            const updates = options.prompt.slice(userBatchStart(options.prompt)).filter(message => {
-              if (message.role !== "user") return false
-              const first = message.content[0]
-              return !(first?.type === "text" && first.text === "Attached media from tool result:" && message.content.some(part => part.type === "file"))
-            })
+            const updates = options.prompt.slice(userBatchStart(options.prompt))
             if (existingTurn.history) {
               existingTurn.history = options.prompt
               existingTurn.reply = ""
