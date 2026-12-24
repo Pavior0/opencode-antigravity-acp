@@ -4,6 +4,7 @@ import type {
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
 import type { SessionContext } from "@opencode/plugin/effect/session"
+import { API_ERROR_ABORT_PATTERN } from "./acp-errors.js"
 import { Option, Schema } from "effect"
 import type { AcpContentBlock } from "./acp-client.js"
 
@@ -112,8 +113,7 @@ export function catalogUpdateText(text: string, sources: readonly unknown[]): st
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode[.\[]/i
 
-export const API_ERROR_ABORT_PATTERN =
-  /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
+export { API_ERROR_ABORT_PATTERN }
 
 const ALLOWED_INSTRUCTION_KEYS = new Set([
   "core/instructions",

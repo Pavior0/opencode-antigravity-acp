@@ -31,11 +31,11 @@ import {
   type AcpSessionUpdate,
   type AcpSessionSetup,
 } from "./acp-client.js"
+import { acpFailure, warningChunk, type AcpFailure } from "./acp-errors.js"
 import { acpIdentity, historyDigest } from "./session-history.js"
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
-  API_ERROR_ABORT_PATTERN,
   CODE_MODE_ROUTING,
   OPENCODE_MCP_SERVER_NAME,
   readCodeModeGuidance,
@@ -141,6 +141,7 @@ interface ActiveTurn {
   reply?: string
   promptSettled: boolean
   abortedOnApiError?: boolean
+  errorTail?: string
   contextTokens?: number
   contextSize?: number
   stepUsage?: AcpPromptResult["usage"]
@@ -151,6 +152,7 @@ interface ActiveTurn {
 }
 
 interface BridgeSession {
+  hostBackground?: boolean
   isChild?: boolean
   idleTimer?: ReturnType<typeof setTimeout>
   backgroundCommands?: { sessionId: string; calls: Set<string> }
@@ -233,7 +235,7 @@ function isDefaultSessionTitle(title: unknown): boolean {
 // that `agy acp` 1.5.25 answers for a stored session it cannot read. Auth (-32000), quota, timeouts, process exits
 // and other internal errors say nothing about the stored session and must not start a new conversation.
 function mayFallBackToNewSession(err: unknown): boolean {
-  if (isStructuredQuotaError(err)) return false
+  if (isStructuredQuotaError(err) || acpFailure(err)) return false
   const e = err as { acpCode?: unknown; message?: unknown } | null | undefined
   if (e?.acpCode === -32002 || e?.acpCode === -32601) return true
   return e?.acpCode === -32603 && typeof e.message === "string" && /failed to read session/i.test(e.message)
@@ -245,7 +247,7 @@ function mayFallBackToNewSession(err: unknown): boolean {
  */
 class AcpResumeFailedError extends Error {
   constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : String(cause))
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
     this.name = "AcpResumeFailedError"
   }
 }
@@ -279,14 +281,6 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
   if (id.includes("claude") || id.includes("gpt")) return "claude-gpt"
   if (id.includes("gemini") || id.includes("orchestrator")) return "gemini"
   return "other"
-}
-
-/**
- * Fatal/auth-level errors trip the "global" cooldown (all models blocked).
- * Everything else reaching the breaker is pool quota exhaustion.
- */
-function isGlobalBreakerError(message: string): boolean {
-  return /\(code 403\)|PERMISSION_DENIED/i.test(message)
 }
 
 interface CatalogCache {
@@ -529,7 +523,7 @@ async function selectModel(proc: AcpProcess, sessionId: string, target: ReturnTy
       await proc.setModel(sessionId, target.acpModelId)
     } catch (error) {
       const code = (error as { acpCode?: number }).acpCode
-      if (code !== -32601 && code !== -32602) throw error
+      if ((code !== -32601 && code !== -32602) || acpFailure(error)) throw error
       fallback = true
     }
   }
@@ -672,11 +666,18 @@ export class SessionBridgeManager {
     this.checkIdentity()
     const cache = this.cache
     if (options?.force || !cache.models || Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS) {
+      await this.loadPersistedCooldown()
+      if (this.isCircuitOpen()) return { models: this.catalog, changed: false }
       const previous = cache.models
       cache.discovering ??= this.discoverModelsFn(this.defaultCwd).then(async live => {
         if (live.length && cache.models === previous) await this.saveCatalog(mergeCatalog(live, cache.models), Date.now())
       }).finally(() => { cache.discovering = undefined })
-      await cache.discovering
+      try {
+        await cache.discovering
+      } catch (error) {
+        this.recordStartupFailure(error)
+        throw error
+      }
     }
     const changed = this.adoptCatalog()
     return { models: this.catalog, changed }
@@ -775,8 +776,9 @@ export class SessionBridgeManager {
   private tripCircuitBreaker(
     reason: string,
     bucket: CooldownBucket = "global",
+    retryAfter = 0,
   ): { until: number; reason: string } {
-    const until = Date.now() + 60_000
+    const until = Math.max(Date.now() + Math.max(60, retryAfter) * 1000, this.cooldownsByBucket.get(bucket)?.until ?? 0)
     const trimmed = reason.trim().slice(0, 180)
     this.cooldownsByBucket.set(bucket, { until, reason: trimmed })
     this.persistCooldownForBucket(bucket, until, trimmed)
@@ -911,12 +913,17 @@ export class SessionBridgeManager {
         // restore in case resume fails and the fresh session owns no history.
         void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
           .then(() => this.trackWarmedIdle(sessionID))
-          .catch(() => {})
+          .catch(error => this.recordStartupFailure(error))
       }
       return this.getState(sessionID)
     }
     void this.ensureWarmSpare().catch(() => {})
     return this.getState("")
+  }
+
+  private recordStartupFailure(error: unknown) {
+    const failure = acpFailure(error instanceof AcpResumeFailedError ? error.cause : error)
+    if (failure) this.recordFailure(failure, "")
   }
 
   private ensureWarmSpare(): Promise<void> {
@@ -967,7 +974,8 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
         if (proc.isClosed) throw new Error("warmed agy acp closed before use")
         this.warmSpare = { proc, cwd: this.defaultCwd, holder }
-      } catch {
+      } catch (error) {
+        this.recordStartupFailure(error)
         this.activeProcs.delete(proc)
         try {
           await proc.dispose()
@@ -1002,7 +1010,8 @@ export class SessionBridgeManager {
     if (!s) return
     clearTimeout(s.idleTimer)
     s.idleTimer = undefined
-    if (hasBackground || !this.canRetire(s)) return
+    s.hostBackground = hasBackground
+    if (!this.canRetire(s)) return
     if (s.isChild) return this.retire(s)
     const proc = s.proc
     s.idleTimer = setTimeout(() => {
@@ -1036,7 +1045,7 @@ export class SessionBridgeManager {
 
   private canRetire(s: BridgeSession) {
     return !this.disposed && !!s.proc && !s.activeTurn && !s.foregroundCount && !s.startLock &&
-      !s.resetLock && !hasRunningBackgroundCommand(s)
+      !s.resetLock && !s.hostBackground && !hasRunningBackgroundCommand(s)
   }
 
   private async retire(s: BridgeSession) {
@@ -1279,34 +1288,8 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     if (!s?.activeTurn) return
     const turn = s.activeTurn
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
-    }
-    // NOTE: do NOT detach the controller here — finishControllerWithError
-    // detaches it itself after enqueueing the error + close. Detaching first
-    // would orphan the stream: the error would sit in bufferedParts and any
-    // reader would hang forever on a never-closing stream.
-    for (const call of turn.pendingMcpCalls.values()) {
-      if (!call.resolved) {
-        call.resolved = true
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-        call.resolve({
-          content: [{ type: "text", text: reason }],
-          isError: true,
-        })
-      } else {
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-      }
-    }
-    turn.pendingMcpCalls.clear()
-    turn.dispatchedCallIds.clear()
+    s.activeTurn = undefined
+    this.rejectPendingCalls(turn, reason)
 
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
@@ -1314,8 +1297,70 @@ export class SessionBridgeManager {
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
-    if (s.activeTurn === turn) s.activeTurn = undefined
     this.notifyChanged(sessionID)
+  }
+
+  private recordFailure(failure: AcpFailure, modelID: string) {
+    if (failure.statusCode === 400) return
+    const bucket = failure.statusCode === 429 && modelID ? quotaBucketForModel(modelID) : "global"
+    return this.tripCircuitBreaker(failure.code, bucket, failure.retryAfter)
+  }
+
+  private haltTurn(s: BridgeSession, turn: ActiveTurn, failure: AcpFailure) {
+    turn.abortedOnApiError = true
+    const cooldown = this.recordFailure(failure, s.lastModelId ?? "")
+    const error = failure.api
+    const proc = s.proc
+    if (proc && !proc.isClosed && s.acpSessionId) proc.notifyCancel(s.acpSessionId)
+    if (failure.statusCode === 401 || failure.statusCode === 403) {
+      void this.runStorageRemove(s.sessionID)
+      s.proc = undefined
+      s.acpSessionId = undefined
+      s.lastModelId = undefined
+      s.lastModeApplied = undefined
+      s.settlingPrompt = undefined
+      if (proc) {
+        this.intentionallyDisposed.add(proc)
+        this.activeProcs.delete(proc)
+        proc.killImmediate()
+      }
+    }
+    if (failure.rpc || !turn.controller) {
+      this.failTurn(s, turn, error)
+    } else {
+      s.lastError = error.message
+      const wait = cooldown ? ` Cooldown until ${new Date(cooldown.until).toLocaleString()}.` : ""
+      this.finishTurnCleanStop(s, turn, `Antigravity ACP halted to prevent retries.${wait}\n${error.message}`,
+        failure.statusCode === 429 ? "quota_cooldown" : "api_error_halted", true)
+    }
+    this.notifyChanged(s.sessionID)
+  }
+
+  private failTurn(s: BridgeSession, turn: ActiveTurn, error: Error) {
+    s.lastError = error.message
+    turn.promptError = error
+    turn.promptSettled = true
+    this.rejectPendingCalls(turn, "Upstream request failed")
+    this.closeOpenBlocks(turn)
+    this.finishUnconfirmedNativeTools(turn)
+    // The host opens the next stream only when the dispatched tool returns.
+    if (!turn.controller && turn.dispatchedCallIds.size) return
+    this.finishControllerWithError(turn, error)
+    if (s.activeTurn === turn) s.activeTurn = undefined
+  }
+
+  private rejectPendingCalls(turn: ActiveTurn, text: string) {
+    if (turn.flushTimer) {
+      clearTimeout(turn.flushTimer)
+      turn.flushTimer = undefined
+    }
+    for (const call of turn.pendingMcpCalls.values()) {
+      call.abortCleanup?.()
+      if (call.resolved) continue
+      call.resolved = true
+      call.resolve({ content: [{ type: "text", text }], isError: true })
+    }
+    turn.pendingMcpCalls.clear()
   }
 
   private finishTurnCleanStop(
@@ -1325,31 +1370,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
-    }
-    for (const call of turn.pendingMcpCalls.values()) {
-      if (!call.resolved) {
-        call.resolved = true
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-        call.resolve({
-          content: [{ type: "text", text }],
-          isError: true,
-        })
-      } else {
-        try {
-          call.abortCleanup?.()
-        } catch {}
-        call.abortCleanup = undefined
-      }
-    }
-    turn.pendingMcpCalls.clear()
-    turn.dispatchedCallIds.clear()
-
+    this.rejectPendingCalls(turn, text)
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(turn)
     const textId = `t_${++turn.partSeq}`
@@ -1486,7 +1507,7 @@ export class SessionBridgeManager {
       if (await this.matchesHistory(source, id, setup.cwd, codeMode, prompt, agent) && !changed()) return fork
       await proc.closeSession(fork.sessionId)
     } catch (err) {
-      if (!mayFallBackToNewSession(err) && (err as { acpCode?: number }).acpCode !== -32602) throw err
+      if (acpFailure(err) || (!mayFallBackToNewSession(err) && (err as { acpCode?: number }).acpCode !== -32602)) throw err
     }
   }
 
@@ -2508,57 +2529,9 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
 
-      if (API_ERROR_ABORT_PATTERN.test(text)) {
-        turn.abortedOnApiError = true
-        if (isGlobalBreakerError(text)) {
-          // Fatal/auth-level: trip the global breaker and tear the session down.
-          const rec = this.tripCircuitBreaker(text, "global")
-          s.lastError = rec.reason
-          void this.runStorageRemove(s.sessionID)
-
-          const proc = s.proc
-          const sid = s.acpSessionId
-          s.proc = undefined
-          s.acpSessionId = undefined
-          s.lastModelId = undefined
-          s.lastModeApplied = undefined
-          s.settlingPrompt = undefined
-          if (proc) {
-            this.intentionallyDisposed.add(proc)
-            this.activeProcs.delete(proc)
-            if (!proc.isClosed) {
-              if (sid) proc.notifyCancel(sid)
-              proc.killImmediate()
-            }
-          }
-
-          this.finishTurnCleanStop(
-            s,
-            turn,
-            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${text.trim()}`,
-            "api_error_halted",
-          )
-        } else {
-          // Model-pool quota: trip only this model's bucket and keep the live
-          // session intact (proc, acpSessionId, and storage all preserved) so
-          // switching to a healthy model in another pool resumes seamlessly.
-          const bucket = quotaBucketForModel(s.lastModelId ?? "")
-          const rec = this.tripCircuitBreaker(text, bucket)
-          s.lastError = rec.reason
-          if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-            s.proc.notifyCancel(s.acpSessionId)
-          }
-
-          this.finishTurnCleanStop(
-            s,
-            turn,
-            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${text.trim()}`,
-            "quota_cooldown",
-          )
-        }
-        this.notifyChanged(s.sessionID)
-        return
-      }
+      const warning = warningChunk(turn.errorTail ?? "", text)
+      turn.errorTail = warning.tail
+      if (warning.failure) return this.haltTurn(s, turn, warning.failure)
 
       if (turn.openReasoningId) {
         const rid = turn.openReasoningId
@@ -2800,10 +2773,6 @@ export class SessionBridgeManager {
     options.abortSignal?.throwIfAborted()
     checkCooldown()
     let upstreamError: Error | undefined
-    const halt = (message: string) => {
-      upstreamError = new Error(message)
-      this.tripCircuitBreaker(message, isGlobalBreakerError(message) ? "global" : quotaBucketForModel(modelID))
-    }
     const text: string[] = []
     let errorTail = ""
     let nativeID: string | undefined
@@ -2821,10 +2790,11 @@ export class SessionBridgeManager {
         const block = update.content
         if (!block || !("text" in block) || typeof block.text !== "string" || upstreamError) return
         text.push(block.text)
-        const recent = errorTail + block.text
-        errorTail = recent.slice(-64)
-        if (API_ERROR_ABORT_PATTERN.test(recent)) {
-          halt(recent)
+        const warning = warningChunk(errorTail, block.text)
+        errorTail = warning.tail
+        if (warning.failure) {
+          this.recordFailure(warning.failure, modelID)
+          upstreamError = warning.failure.api
           proc.killImmediate()
         }
       },
@@ -2841,7 +2811,7 @@ export class SessionBridgeManager {
       if (!session?.sessionId) throw new Error("Missing ACP summary session ID")
       const sid = String(session.sessionId)
       nativeID = sid
-      await selectModel(proc, sid, resolveAcpModelTarget(this.catalog, modelID, variant))
+      await selectModel(proc, sid, resolveAcpModelTarget(this.cache.models ?? this.catalog, modelID, variant))
       options.abortSignal?.throwIfAborted()
       checkCooldown()
       const result = await proc.prompt(sid, compactionPrompt(fork ? options.prompt.slice(userBatchStart(options.prompt)) : options.prompt), { signal: options.abortSignal })
@@ -2861,8 +2831,10 @@ export class SessionBridgeManager {
       }) }
     } catch (error) {
       if (upstreamError) throw upstreamError
-      if (error instanceof Error && API_ERROR_ABORT_PATTERN.test(error.message) && !this.cooldownForModel(modelID)) halt(error.message)
-      throw error
+      const failure = acpFailure(error)
+      if (!failure) throw error
+      this.recordFailure(failure, modelID)
+      throw failure.api
     } finally {
       this.activeProcs.delete(proc)
       await proc.dispose()
@@ -2936,7 +2908,7 @@ export class SessionBridgeManager {
             if (choice?.type === "tool" && choice.toolName !== tool.name) continue
             tools[tool.name] = { description: tool.description ?? "", input: tool.inputSchema }
           }
-          bridge.updateContextSnapshot(sessionID, { ...s.contextSnapshot, tools })
+          bridge.updateContextSnapshot(sessionID, { systemText: "", agent: hdrs["x-opencode-agent"] ?? s.contextSnapshot.agent, tools })
         }
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -3147,6 +3119,8 @@ export class SessionBridgeManager {
         // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.
         const resumeFailedResponse = (err: unknown) => {
           if (!(err instanceof AcpResumeFailedError)) return undefined
+          const failure = acpFailure(err.cause)
+          if (failure) bridge.recordFailure(failure, modelID)
           const msg = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
           s.lastError = msg
           bridge.notifyChanged(sessionID)
@@ -3182,16 +3156,12 @@ export class SessionBridgeManager {
         let ensuredGeneration = s.startGeneration
 
         // Apply model + thinking level target
-        const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
+        const target = resolveAcpModelTarget(bridge.cache.models ?? bridge.catalog, modelID, variant)
         const applyModelTarget = async (): Promise<void> => {
           if (s.lastModelId !== target.acpModelId) {
             try {
               await selectModel(proc, acpSessionId, target)
             } catch (error) {
-              if (error instanceof Error && API_ERROR_ABORT_PATTERN.test(error.message)) {
-                bridge.tripCircuitBreaker(error.message, isGlobalBreakerError(error.message) ? "global" : quotaBucketForModel(modelID))
-                throw error
-              }
               s.lastModelId = undefined
               throw error
             }
@@ -3383,82 +3353,13 @@ export class SessionBridgeManager {
                   // the retry still carries the preamble.
                   s.pendingPreambleSessionId = consumedPreambleSessionId
                 }
-                turn.promptSettled = true
                 const error = err instanceof Error ? err : new Error(String(err))
-                turn.promptError = error
 
-                if (API_ERROR_ABORT_PATTERN.test(error.message)) {
-                  turn.abortedOnApiError = true
-                  if (isGlobalBreakerError(error.message)) {
-                    // Fatal/auth-level: trip the global breaker and tear the session down.
-                    const rec = bridge.tripCircuitBreaker(error.message, "global")
-                    s.lastError = rec.reason
-                    void bridge.runStorageRemove(sessionID)
-                    bridge.intentionallyDisposed.add(proc)
-                    bridge.activeProcs.delete(proc)
-                    if (s.proc === proc) {
-                      s.proc = undefined
-                      s.acpSessionId = undefined
-                    }
-                    s.lastModelId = undefined
-                    s.lastModeApplied = undefined
-                    s.settlingPrompt = undefined
-                    proc.killImmediate()
-                    bridge.finishTurnCleanStop(
-                      s,
-                      turn,
-                      `Antigravity ACP halted immediately after upstream API error to prevent retry loops:\n${error.message}`,
-                      "api_error_halted",
-                    )
-                  } else {
-                    // Model-pool quota: trip only this turn's bucket; keep the
-                    // live proc, session id, and storage so a healthy pool
-                    // resumes the same session seamlessly.
-                    const rec = bridge.tripCircuitBreaker(
-                      error.message,
-                      quotaBucketForModel(s.lastModelId ?? modelID),
-                    )
-                    s.lastError = rec.reason
-                    if (!proc.isClosed) {
-                      proc.notifyCancel(acpSessionId)
-                    }
-                    bridge.finishTurnCleanStop(
-                      s,
-                      turn,
-                      `Antigravity ACP halted this turn on a quota error (60s cooldown for this model pool — other pools are unaffected, switch models to continue immediately):\n${error.message}`,
-                      "quota_cooldown",
-                    )
-                  }
-                  bridge.notifyChanged(sessionID)
-                  return
-                }
+                const failure = acpFailure(error)
+                if (failure) return bridge.haltTurn(s, turn, failure)
 
                 if (s.settlingPrompt === tracked && !proc.isClosed) proc.notifyCancel(acpSessionId)
-                if (turn.flushTimer) {
-                  clearTimeout(turn.flushTimer)
-                  turn.flushTimer = undefined
-                }
-                for (const c of turn.pendingMcpCalls.values()) {
-                  if (!c.resolved) {
-                    c.resolved = true
-                    try {
-                      c.abortCleanup?.()
-                    } catch {}
-                    c.abortCleanup = undefined
-                    c.resolve({ content: [{ type: "text", text: error.message }], isError: true })
-                  } else {
-                    try {
-                      c.abortCleanup?.()
-                    } catch {}
-                    c.abortCleanup = undefined
-                  }
-                }
-                turn.pendingMcpCalls.clear()
-                turn.dispatchedCallIds.clear()
-
-                s.lastError = error.message
-                bridge.finishControllerWithError(turn, error)
-                if (s.activeTurn === turn) s.activeTurn = undefined
+                bridge.failTurn(s, turn, error)
                 bridge.notifyChanged(sessionID)
               })
           }
@@ -3467,6 +3368,11 @@ export class SessionBridgeManager {
         })
 
         return { stream }
+        } catch (error) {
+          const failure = acpFailure(error)
+          if (!failure) throw error
+          bridge.recordFailure(failure, modelID)
+          throw failure.api
         } finally {
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
         }

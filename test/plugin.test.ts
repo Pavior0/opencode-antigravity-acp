@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { APICallError } from "@ai-sdk/provider"
+import { acpFailure } from "../src/acp-errors.js"
 import { Effect, Stream } from "effect"
 import {
   AgyNotFoundError,
@@ -324,14 +326,16 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
-  test.each(["aborted", "failed", "ok"])("rechecks tool choice and propagates %s on continuation", async status => {
+  test.each(["aborted", "failed", "ok", "upstream-error"])("rechecks tool choice and propagates %s on continuation", async status => {
     const pending = Promise.withResolvers<{ stopReason: string }>()
     let cancels = 0
+    let prompts = 0
     const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
       createProc: () => ({
         isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
-        setMode: async () => {}, dispose: async () => {}, prompt: () => pending.promise,
+        setMode: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+        prompt: () => { prompts++; return pending.promise },
         cancel: async () => { cancels++; pending.resolve({ stopReason: "cancelled" }) },
       } as any),
     })
@@ -346,7 +350,10 @@ describe("SessionBridgeManager native ACP tool results", () => {
       ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
       const id = (await readAllParts(first.stream)).find(p => p.type === "tool-call").toolCallId
       const queued = call()
-      if (status !== "ok") bridge.captureToolResults("relay-test", [{ role: "tool", content: [{
+      if (status === "upstream-error") {
+        pending.reject(Object.assign(new Error("invalid prompt"), { acpCode: -32602 }))
+        expect((await result).isError).toBe(true)
+      } else if (status !== "ok") bridge.captureToolResults("relay-test", [{ role: "tool", content: [{
         type: "tool-result", id, name: "execute", result: { type: "error", value: { error: { type: status } } },
       }] }])
       const next = await lm.doStream({ ...request, toolChoice: { type: "none" }, prompt: [{
@@ -359,7 +366,10 @@ describe("SessionBridgeManager native ACP tool results", () => {
       if (session.activeTurn) (bridge as any).tryFlushToolCalls(session, session.activeTurn)
       expect((await queued).isError).toBe(true)
       pending.resolve({ stopReason: "end_turn" })
-      expect((await readAllParts(next.stream)).some(p => p.type === "tool-call")).toBe(false)
+      const parts = await readAllParts(next.stream)
+      expect(parts.some(p => p.type === "tool-call")).toBe(false)
+      if (status === "upstream-error") expect(parts.at(-1)?.error.statusCode).toBe(400)
+      expect(prompts).toBe(1)
     } finally {
       pending.resolve({ stopReason: "cancelled" })
       await bridge.disposeAll()
@@ -3285,6 +3295,7 @@ describe("Token/context window usage reporting", () => {
           closeSession: async () => {},
           notifyCancel: () => {},
           cancel: async () => {},
+          killImmediate: () => {},
           prompt: promptImpl(onUpdate),
           dispose: async () => {},
         } as any
@@ -3451,6 +3462,91 @@ describe("Token/context window usage reporting", () => {
     const parts2 = await readAllParts(res2.stream)
     expect(parts2.find((p) => p.type === "finish")?.usage.inputTokens.total).toBeUndefined()
     await bridge.disposeAll()
+  })
+
+  test.each([
+    ["UNAUTHENTICATED", "login required", 401, "authentication_error"],
+    ["PERMISSION_DENIED", "disabled", 403, "permission_denied"],
+    ["INVALID_ARGUMENT", "invalid prompt: context length exceeded", 400, "context_length_exceeded"],
+    ["RESOURCE_EXHAUSTED", "Model quota reached. Resets in 2h 15m", 429, "quota_exceeded"],
+    ["RESOURCE_EXHAUSTED", "Retry after 90 seconds", 429, "rate_limit_exceeded"],
+  ] as const)("maps ACP %s (%s) to a non-retryable provider failure", async (status, message, http, code) => {
+    const source = Object.assign(new Error(message), { acpCode: -32603, acpData: { status } })
+    const { bridge } = makeUsageBridge(() => async () => { throw source })
+    try {
+      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+      })
+      const parts = await readAllParts(stream)
+      const error = parts.find(p => p.type === "error")?.error
+      expect(APICallError.isInstance(error)).toBe(true)
+      expect(error.statusCode).toBe(http)
+      expect(error.isRetryable).toBe(false)
+      expect(JSON.parse(error.responseBody).error.code).toBe(code)
+      if (http === 429) {
+        const seconds = code === "quota_exceeded" ? 8100 : 90
+        expect(error.responseHeaders["retry-after"]).toBe(String(seconds))
+        expect(bridge.getState("__default__").cooldownUntil).toBeGreaterThan(Date.now() + (seconds - 1) * 1000)
+      }
+      if (http === 400) expect(bridge.isCircuitOpen()).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("persists a server-directed wait across reload without prompting again", async () => {
+    const ctx = makeMockCtx()
+    let calls = 0
+    const open = () => new SessionBridgeManager(ctx, ".", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "cooldown" }), setMode: async () => {},
+        setModel: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: async () => {
+          calls++
+          throw Object.assign(new Error("Rate limit exceeded"), {
+            acpCode: -32603, acpData: { status: "RESOURCE_EXHAUSTED", details: [{ retryDelay: "381.5s" }] },
+          })
+        },
+      } as any),
+    })
+    const request = async (bridge: SessionBridgeManager) => {
+      try {
+        const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+        })
+        return await readAllParts(stream)
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+    const first = await request(open())
+    expect(first.at(-1)?.error.responseHeaders["retry-after"]).toBe("382")
+    const afterReload = await request(open())
+    expect(afterReload.at(-1)?.finishReason.raw).toBe("circuit_open")
+    expect(calls).toBe(1)
+  })
+
+  test("isolates warning lines from normal answer fragments and honors absolute reset times", async () => {
+    const now = Date.parse("2026-12-22T00:00:00Z")
+    const reset = acpFailure(new Error("Usage limit reached. Resets at 2026-12-22T01:00:00Z."), now)
+    expect(reset?.retryAfter).toBe(3600)
+    expect(acpFailure(new Error("The sample returned PERMISSION_DENIED (code 403)"))).toBeUndefined()
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      for (const text of ["Explain ", "RESOURCE_EXHAUSTED", " (code 429) in this example."]) {
+        onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+      }
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+      })
+      expect(result.content[0]).toMatchObject({ text: "Explain RESOURCE_EXHAUSTED (code 429) in this example." })
+      expect(bridge.isCircuitOpen()).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("a quota error preserves the current context without inventing billed usage", async () => {
