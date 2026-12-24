@@ -5,6 +5,7 @@ import path from "node:path"
 import { APICallError } from "@ai-sdk/provider"
 import { acpFailure } from "../src/acp-errors.js"
 import { Effect, Stream } from "effect"
+import { TestClock } from "effect/testing"
 import {
   AgyNotFoundError,
   FALLBACK_MODELS,
@@ -324,6 +325,48 @@ describe("SessionBridgeManager native ACP tool results", () => {
     } finally {
       await bridge.disposeAll()
     }
+  })
+
+  test("flushes once at 60 ms and distinguishes queued calls at the 170 second MCP deadline", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      const pending = Promise.withResolvers<{ stopReason: string }>()
+      const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+        clock,
+        createProc: () => ({
+          isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: "native" }), setModel: async () => {},
+          setMode: async () => {}, dispose: async () => {}, notifyCancel: () => {},
+          prompt: () => pending.promise,
+        } as any),
+      })
+      try {
+        bridge.updateContextSnapshot("relay-test", executeSnapshot)
+        const request = bridge.createLanguageModel("gemini-helium").doStream({
+          ...codeModeRequest([]), prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }],
+        })
+        const { stream } = yield* Effect.promise(() => request)
+        const replies: any[] = []
+        const call = () => (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal)
+          .then((reply: any) => replies.push(reply))
+        const first = call()
+        yield* clock.adjust("60 millis")
+        const parts = yield* Effect.promise(() => readAllParts(stream))
+        expect(parts.filter(p => p.type === "tool-call")).toHaveLength(1)
+        const queued = call()
+        yield* clock.adjust("169939 millis")
+        expect(replies).toHaveLength(0)
+        yield* clock.adjust("1 millis")
+        expect(replies[0].content[0].text).toContain("Do not repeat")
+        yield* clock.adjust("60 millis")
+        yield* Effect.promise(() => Promise.all([first, queued]))
+        expect(replies[1].isError).toBe(true)
+        expect(replies[1].content[0].text).toContain("did not dispatch")
+      } finally {
+        pending.resolve({ stopReason: "end_turn" })
+        yield* Effect.promise(() => bridge.disposeAll())
+      }
+    })))
   })
 
   test.each(["aborted", "failed", "ok", "upstream-error", "disconnected-aborted", "rejected-aborted"])("rechecks tool choice and propagates %s on continuation", async status => {
@@ -1731,6 +1774,38 @@ describe("History sanitizer & cross-model context handoff", () => {
     await bridge.disposeAll()
   })
 
+  test("concurrent callers share a failed tool refresh without creating a replacement session", async () => {
+    const gate = Promise.withResolvers<void>()
+    const failure = Object.assign(new Error("Rate limit exceeded"), { acpCode: -32603 })
+    let calls = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        closeSession: async () => {}, setMode: async () => {}, dispose: async () => {},
+        newSession: async () => {
+          if (++calls === 1) return { sessionId: "warm" }
+          await gate.promise
+          throw failure
+        },
+      } as any),
+    })
+    try {
+      const s = (bridge as any).getOrCreateSession("shared")
+      const start = () => (bridge as any).ensureAcpSession(s)
+      await start()
+      bridge.updateContextSnapshot("shared", {
+        systemText: "", agent: "build", tools: { execute: { description: "run", input: { type: "object" } } },
+      })
+      const results = Promise.allSettled([start(), start()])
+      gate.resolve()
+      expect(await results).toEqual(Array(2).fill({ status: "rejected", reason: failure }))
+      expect(calls).toBe(2)
+    } finally {
+      gate.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
   test("stops before prompting when a tool refresh hits a server cooldown", async () => {
     const calls: string[] = []
     const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
@@ -2912,6 +2987,43 @@ describe("Remaining fixes regression", () => {
     expect(text).toContain("[Attached file: e.png")
     expect(JSON.stringify(blocks)).not.toContain("/tmp/foo.png")
     expect(JSON.stringify(blocks)).not.toContain("https://example.com")
+  })
+
+  test("cancels the main worker's idle deadline on reuse and respects host background work", async () => {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const clock = yield* TestClock.make()
+      let exits = 0
+      const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+        clock,
+        createProc: () => ({
+          initialize: async () => ({}), authenticate: async () => ({}), isClosed: false,
+          newSession: async () => ({ sessionId: "native" }),
+          setMode: async () => {}, setModel: async () => {}, dispose: async () => { exits++ },
+          prompt: async () => ({ stopReason: "end_turn" }),
+        } as any),
+      })
+      const send = () => bridge.createLanguageModel("gemini-helium").doGenerate({
+        headers: { "x-opencode-session-id": "root" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+      })
+      try {
+        yield* Effect.promise(send)
+        yield* Effect.promise(() => bridge.handleIdle("root", false))
+        yield* clock.adjust("4 minutes")
+        yield* Effect.promise(send)
+        yield* clock.adjust("2 minutes")
+        expect(exits).toBe(0)
+        yield* Effect.promise(() => bridge.handleIdle("root", false))
+        yield* Effect.promise(() => bridge.handleIdle("root", true))
+        yield* clock.adjust("5 minutes")
+        expect(exits).toBe(0)
+        yield* Effect.promise(() => bridge.handleIdle("root", false))
+        yield* clock.adjust("5 minutes")
+        expect(exits).toBe(1)
+      } finally {
+        yield* Effect.promise(() => bridge.disposeAll())
+      }
+    })))
   })
 
   test("retires idle children, protects background work and resumes their stored conversation", async () => {

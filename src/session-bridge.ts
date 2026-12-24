@@ -10,7 +10,7 @@ import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
-import { Effect, Exit, FiberSet, Option, Schema, Scope, Semaphore } from "effect"
+import { Clock, Deferred, Effect, Exit, FiberHandle, FiberMap, FiberSet, Option, Schema, Scope, Semaphore } from "effect"
 import {
   AcpProcess,
   AgyNotFoundError,
@@ -136,7 +136,6 @@ interface ActiveTurn {
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
   hostAborted?: boolean
-  flushTimer?: ReturnType<typeof setTimeout>
   steer?: (blocks: AcpContentBlock[]) => void
   history?: LanguageModelV3Prompt
   reply?: string
@@ -152,10 +151,23 @@ interface ActiveTurn {
   promptError?: Error
 }
 
+interface StartOptions {
+  readonly retryOnStale?: boolean
+  readonly markFreshHandoff?: boolean
+  readonly guidance?: CodeModeGuidance
+  readonly prompt?: LanguageModelV3Prompt
+  readonly skipFork?: boolean
+}
+
+interface StartedSession {
+  proc: AcpProcess
+  acpSessionId: string
+  freshSession: boolean
+}
+
 interface BridgeSession {
   hostBackground?: boolean
   isChild?: boolean
-  idleTimer?: ReturnType<typeof setTimeout>
   backgroundCommands?: { sessionId: string; calls: Set<string> }
   recovery?: string
   readonly sessionID: string
@@ -173,15 +185,10 @@ interface BridgeSession {
   contextSnapshot?: SessionContextSnapshot
   readonly generatedMcpNames: Map<string, string>
   activeTurn?: ActiveTurn
-  startLock?: Promise<void>
-  /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
+  readonly lifecycle: Semaphore.Semaphore
+  starting?: Deferred.Deferred<void, unknown>
+  cleanup?: Deferred.Deferred<void>
   startGeneration: number
-  /**
-   * Settles when the latest resetSession cleanup (including runStorageRemove)
-   * finishes. Joiners and stale-start retries await it before reading storage
-   * or spawning, so a replacement session never resumes a half-torn-down id.
-   */
-  resetLock?: Promise<void>
   /**
    * Set when a fresh `agy acp` session is installed while the OpenCode thread
    * already has prior turns (e.g. resume failed during a background warm).
@@ -281,7 +288,9 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * server-side before a follow-up turn sends a new prompt on the same live
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
-const SETTLING_PROMPT_TIMEOUT_MS = 2000
+function promptTimedOut(settling: Promise<void>) {
+  return Effect.promise(() => settling).pipe(Effect.timeoutOption("2 seconds"), Effect.map(Option.isNone))
+}
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -571,6 +580,25 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
   return { status: update.status ?? "completed", title: update.title }
 }
 
+const bridgeTasks = Effect.gen(function* () {
+  const pending = yield* FiberSet.make<void, never>()
+  const warming = yield* FiberHandle.make<void, never>()
+  const timers = yield* FiberMap.make<BridgeSession | ActiveTurn | PendingMcpCall, void, never>()
+  return {
+    run: yield* FiberSet.runtime(pending)(),
+    drain: FiberSet.awaitEmpty(pending),
+    notify: yield* FiberSet.makeRuntime(),
+    warm: yield* FiberHandle.runtime(warming)(),
+    awaitWarm: FiberHandle.awaitEmpty(warming),
+    schedule: yield* FiberMap.runtime(timers)(),
+    scheduled: (turn: ActiveTurn) => FiberMap.hasUnsafe(timers, turn),
+    cancel: (owner: BridgeSession | ActiveTurn | PendingMcpCall) => {
+      const pending = FiberMap.getUnsafe(timers, owner)
+      if (Option.isSome(pending)) pending.value.interruptUnsafe()
+    },
+  }
+})
+
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
@@ -584,14 +612,11 @@ export class SessionBridgeManager {
   private createProcFn: (options: AcpProcessOptions) => AcpProcess | Promise<AcpProcess>
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
   private readonly scope = Scope.makeUnsafe()
-  private readonly writes = Effect.runSync(FiberSet.make<void, never>().pipe(Scope.provide(this.scope)))
-  private readonly write = Effect.runSync(FiberSet.runtime(this.writes)())
-  private readonly notify = Effect.runSync(FiberSet.makeRuntime().pipe(Scope.provide(this.scope)))
+  private readonly tasks: Effect.Success<typeof bridgeTasks>
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
   private warmSpare?: WarmSpare
-  private warmSpareLock?: Promise<void>
   /**
    * OpenCode session IDs whose proc was installed by a background warm and
    * which have not run a real turn yet (LRU order, oldest first). Bounded by
@@ -606,6 +631,7 @@ export class SessionBridgeManager {
     private readonly defaultCwd: string,
     onStateChanged?: (sessionID: string) => void,
     options?: {
+      readonly clock?: Clock.Clock
       readonly onCatalogChanged?: () => void
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
@@ -613,6 +639,8 @@ export class SessionBridgeManager {
       readonly readPreamble?: typeof readAcpPreamble
     },
   ) {
+    const tasks = bridgeTasks.pipe(Scope.provide(this.scope))
+    this.tasks = Effect.runSync(options?.clock ? Effect.provideService(tasks, Clock.Clock, options.clock) : tasks)
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
     this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
@@ -769,7 +797,7 @@ export class SessionBridgeManager {
 
   private persistCooldownForBucket(bucket: CooldownBucket, until: number, reason: string) {
     const key = `${COOLDOWN_STORAGE_KEY}:${bucket}`
-    this.write(cooldownWrites.withPermit(Effect.gen({ self: this }, function* () {
+    this.tasks.run(cooldownWrites.withPermit(Effect.gen({ self: this }, function* () {
       const saved = decodeCooldown(yield* this.ctx.storage.get(key))
       if (Option.isSome(saved) && saved.value.until >= until) return
       yield* this.ctx.storage.set(key, { until, reason })
@@ -820,6 +848,7 @@ export class SessionBridgeManager {
         codeModeEnabled: true,
         generatedMcpNames: new Map(),
         lastError: null,
+        lifecycle: Semaphore.makeUnsafe(1),
         startGeneration: 0,
       }
       this.sessions.set(sessionID, s)
@@ -884,7 +913,7 @@ export class SessionBridgeManager {
   /**
    * Pre-warm `agy acp` in the background so the first real turn doesn't pay
    * a cold spawn. With a real session ID the session's own `ensureAcpSession`
-   * runs (deduplicated via `s.startLock`); with an empty ID (unsaved new tab)
+   * runs (deduplicated via `s.starting`); with an empty ID (unsaved new tab)
    * a spare initialized + authenticated proc is parked for the first real
    * `ses_...` session to claim. Never throws — the foreground turn surfaces
    * and retries any failure itself.
@@ -901,24 +930,28 @@ export class SessionBridgeManager {
     if (this.disposed || this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
-      if (!s.proc && !s.startLock && (typeof await this.runStorageGet(sessionID) === "object" ||
+      if (!s.proc && !s.starting && (typeof await this.runStorageGet(sessionID) === "object" ||
         await Effect.runPromise(this.ctx.storage.get(HISTORY_PREFIX + sessionID).pipe(Effect.orElseSucceed(() => undefined))))) {
         // Only a foreground request can establish compatibility with a stored append.
         return this.getState(sessionID)
       }
-      if (!s.proc && !s.startLock) {
-        // Pre-warm in the background; a real turn joins via startLock or reuses the install.
+      if (!s.proc && !s.starting) {
+        // Pre-warm in the background; a real turn joins via starting or reuses the install.
         // No retry on stale: if a reset invalidates this warm, it stays torn
         // down (the foreground turn re-warms on demand) instead of eagerly
         // reinstalling behind the reset. markFreshHandoff arms the text-handoff
         // restore in case resume fails and the fresh session owns no history.
-        void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
-          .then(() => this.trackWarmedIdle(sessionID))
-          .catch(error => this.recordStartupFailure(error))
+        this.tasks.run(Effect.tryPromise({
+          try: async () => {
+            await this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
+            await this.trackWarmedIdle(sessionID)
+          },
+          catch: cause => cause,
+        }).pipe(Effect.catch(error => Effect.sync(() => this.recordStartupFailure(error)))))
       }
       return this.getState(sessionID)
     }
-    void this.ensureWarmSpare().catch(() => {})
+    this.tasks.warm(Effect.tryPromise(() => this.ensureWarmSpare()).pipe(Effect.ignore), { onlyIfMissing: true })
     return this.getState("")
   }
 
@@ -927,67 +960,60 @@ export class SessionBridgeManager {
     if (failure) this.recordFailure(failure, "")
   }
 
-  private ensureWarmSpare(): Promise<void> {
-    if (this.disposed) return Promise.resolve()
+  private async ensureWarmSpare(): Promise<void> {
+    if (this.disposed) return
     const existing = this.warmSpare
-    if (existing && !existing.proc.isClosed) return Promise.resolve()
+    if (existing && !existing.proc.isClosed) return
     if (existing) this.warmSpare = undefined
-    if (this.warmSpareLock) return this.warmSpareLock
-    const p = (async () => {
-      const holder: { owner?: BridgeSession } = {}
-      const proc = await this.createProcFn({
-        agent: "opencode-acp",
-        cwd: this.defaultCwd,
-        dangerouslySkipPermissions: false,
-        onUpdate: (sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update, sid)
-        },
-        onPermissionRequest: (params) =>
-          holder.owner
-            ? this.handlePermissionRequest(holder.owner, params)
-            : Promise.resolve({ outcome: "cancelled" as const }),
-        onElicitation: (params) =>
-          holder.owner
-            ? this.handleElicitation(holder.owner, params)
-            : Promise.resolve({ action: "decline" as const }),
-        onExit: (code, signal, tail) => {
-          this.activeProcs.delete(proc)
-          const owner = holder.owner
-          if (owner && owner.proc === proc) {
-            // Claimed and installed: standard session cleanup. Otherwise the
-            // spare was superseded before install — just drop the slot.
-            this.handleProcExit(owner, proc, code, signal, tail)
-          } else if (this.warmSpare?.proc === proc) {
-            this.warmSpare = undefined
-          }
-        },
-      })
-      this.activeProcs.add(proc)
-      try {
-        await proc.initialize()
-        if (this.disposed) throw new PluginDisposedError()
-        try {
-          await proc.authenticate()
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-        }
-        if (this.disposed) throw new PluginDisposedError()
-        if (proc.isClosed) throw new Error("warmed agy acp closed before use")
-        this.warmSpare = { proc, cwd: this.defaultCwd, holder }
-      } catch (error) {
-        this.recordStartupFailure(error)
+    const holder: { owner?: BridgeSession } = {}
+    const proc = await this.createProcFn({
+      agent: "opencode-acp",
+      cwd: this.defaultCwd,
+      dangerouslySkipPermissions: false,
+      onUpdate: (sid, update) => {
+        if (holder.owner) this.handleAcpUpdate(holder.owner, update, sid)
+      },
+      onPermissionRequest: (params) =>
+        holder.owner
+          ? this.handlePermissionRequest(holder.owner, params)
+          : Promise.resolve({ outcome: "cancelled" as const }),
+      onElicitation: (params) =>
+        holder.owner
+          ? this.handleElicitation(holder.owner, params)
+          : Promise.resolve({ action: "decline" as const }),
+      onExit: (code, signal, tail) => {
         this.activeProcs.delete(proc)
-        try {
-          await proc.dispose()
-        } catch {}
-        if (this.warmSpare?.proc === proc) this.warmSpare = undefined
-      }
-    })()
-    this.warmSpareLock = p.finally(() => {
-      this.warmSpareLock = undefined
+        const owner = holder.owner
+        if (owner && owner.proc === proc) {
+          // Claimed and installed: standard session cleanup. Otherwise the
+          // spare was superseded before install — just drop the slot.
+          this.handleProcExit(owner, proc, code, signal, tail)
+        } else if (this.warmSpare?.proc === proc) {
+          this.warmSpare = undefined
+        }
+      },
     })
-    return this.warmSpareLock
+    this.activeProcs.add(proc)
+    try {
+      await proc.initialize()
+      if (this.disposed) throw new PluginDisposedError()
+      try {
+        await proc.authenticate()
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+      }
+      if (this.disposed) throw new PluginDisposedError()
+      if (proc.isClosed) throw new Error("warmed agy acp closed before use")
+      this.warmSpare = { proc, cwd: this.defaultCwd, holder }
+    } catch (error) {
+      this.recordStartupFailure(error)
+      this.activeProcs.delete(proc)
+      try {
+        await proc.dispose()
+      } catch {}
+      if (this.warmSpare?.proc === proc) this.warmSpare = undefined
+    }
   }
 
   private async trackWarmedIdle(sessionID: string): Promise<void> {
@@ -996,7 +1022,7 @@ export class SessionBridgeManager {
     // Only genuinely idle warmed sessions count: an in-flight start, a live
     // turn, a foreground reservation, a dead proc, or a torn-down session
     // means there's nothing to bound.
-    if (!s || hasRunningBackgroundCommand(s) || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || !s.acpSessionId) return
+    if (!s || hasRunningBackgroundCommand(s) || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.starting || !s.acpSessionId) return
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
@@ -1009,30 +1035,20 @@ export class SessionBridgeManager {
   async handleIdle(sessionID: string, hasBackground: boolean): Promise<void> {
     const s = this.sessions.get(sessionID)
     if (!s) return
-    clearTimeout(s.idleTimer)
-    s.idleTimer = undefined
+    this.tasks.cancel(s)
     s.hostBackground = hasBackground
     if (!this.canRetire(s)) return
     const settling = s.settlingPrompt
     const proc = s.proc
-    if (settling) {
-      const timer = setTimeout(() => {
-        if (s.idleTimer !== timer || s.proc !== proc || s.settlingPrompt !== settling || !this.canRetire(s)) return
-        s.settlingPrompt = undefined
-        void this.retire(s)
-      }, SETTLING_PROMPT_TIMEOUT_MS)
-      s.idleTimer = timer
-      timer.unref?.()
-      void settling.then(() => {
-        if (s.idleTimer === timer && s.proc === proc && !s.settlingPrompt) void this.handleIdle(sessionID, false)
-      })
-      return
-    }
-    if (s.isChild) return this.retire(s)
-    s.idleTimer = setTimeout(() => {
-      if (s.proc === proc) void this.retire(s)
-    }, 300_000)
-    s.idleTimer.unref?.()
+    if (s.isChild && !settling) return this.retire(s)
+    this.tasks.schedule(s, Effect.gen({ self: this }, function* () {
+      const hung = settling && (yield* promptTimedOut(settling))
+      if (s.proc !== proc || !this.canRetire(s)) return
+      if (hung && s.settlingPrompt === settling) s.settlingPrompt = undefined
+      if (s.settlingPrompt) return
+      if (!hung && !s.isChild) yield* Effect.sleep("5 minutes")
+      if (s.proc === proc) yield* Effect.promise(() => this.retire(s))
+    }))
   }
 
   async executionEnded(sessionID: string, created: number, reason?: string): Promise<void> {
@@ -1046,25 +1062,31 @@ export class SessionBridgeManager {
   }
 
   private canRetire(s: BridgeSession) {
-    return !this.disposed && !!s.proc && !s.activeTurn && !s.foregroundCount && !s.startLock &&
-      !s.resetLock && !s.hostBackground && !hasRunningBackgroundCommand(s)
+    return !this.disposed && !!s.proc && !s.activeTurn && !s.foregroundCount && !s.starting &&
+      !s.cleanup && !s.hostBackground && !hasRunningBackgroundCommand(s)
+  }
+
+  private async cleanupSession(s: BridgeSession, cleanup: () => Promise<void>) {
+    const done = Deferred.makeUnsafe<void>()
+    s.cleanup = done
+    this.untrackWarmedIdle(s.sessionID)
+    try {
+      await Effect.runPromise(s.lifecycle.withPermit(Effect.tryPromise({ try: cleanup, catch: cause => cause })))
+    } finally {
+      if (s.cleanup === done) s.cleanup = undefined
+      Deferred.doneUnsafe(done, Exit.void)
+    }
   }
 
   private async retire(s: BridgeSession) {
     const proc = s.proc
     if (!proc || s.settlingPrompt || !this.canRetire(s)) return
-    this.untrackWarmedIdle(s.sessionID)
-    clearTimeout(s.idleTimer)
-    s.idleTimer = undefined
     this.intentionallyDisposed.add(proc)
     this.activeProcs.delete(proc)
     s.proc = undefined
-    if (!proc.isClosed) {
-      const retiring = proc.dispose().catch(() => {})
-      s.resetLock = retiring
-      await retiring
-      if (s.resetLock === retiring) s.resetLock = undefined
-    }
+    await this.cleanupSession(s, async () => {
+      if (!proc.isClosed) await proc.dispose().catch(() => {})
+    })
     this.notifyChanged(s.sessionID)
   }
 
@@ -1079,7 +1101,7 @@ export class SessionBridgeManager {
       sessionID,
       mode: s?.mode ?? "auto",
       codeModeEnabled: s?.codeModeEnabled ?? true,
-      starting: Boolean(s?.startLock),
+      starting: Boolean(s?.starting),
       recovery: s?.acpSessionId ? s.recovery ?? null : null,
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
@@ -1127,54 +1149,37 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
-  async resetSession(sessionID: string): Promise<SessionPublicState> {
+  resetSession(sessionID: string): Promise<SessionPublicState> {
+    return this.reset(sessionID, "full")
+  }
+
+  softResetForHandoff(sessionID: string): Promise<SessionPublicState> {
+    return this.reset(sessionID, "handoff")
+  }
+
+  private async reset(sessionID: string, kind: "full" | "handoff") {
     const s = this.sessions.get(sessionID)
     if (s) {
-      clearTimeout(s.idleTimer)
-      // Publish a completion barrier BEFORE doing anything async: joiners in
-      // ensureAcpSession (and its stale-start retry) await this lock, so a
-      // replacement session never reads storage or spawns until our cleanup —
-      // including runStorageRemove below — has fully finished.
-      let releaseReset!: () => void
-      const resetGate = new Promise<void>((r) => {
-        releaseReset = r
-      })
-      const prevReset = s.resetLock
-      s.resetLock = resetGate
-      // A torn-down session is idle-warmed no longer; drop it so stale
-      // entries can't inflate the cap or get evicted later.
-      this.untrackWarmedIdle(sessionID)
-      try {
-        if (prevReset) {
-          try {
-            await prevReset
-          } catch {}
-        }
-        // Invalidate any in-flight ensureAcpSession start, then wait for it to
-        // settle so it cannot install a stale proc after we clean up.
-        // Note: a foreground turn already awaiting ensureAcpSession transparently
-        // retries after this reset and installs with the current mode (seamless
-        // setCodeMode handoff) — that post-reset install is by design. Background
-        // warms never retry, so a user reset during a pure warm stays torn down.
-        s.startGeneration++
-        const inFlight = s.startLock
-        if (inFlight) {
-          try {
-            await inFlight
-          } catch {}
-        }
-        await this.handleInterrupt(sessionID, "Session reset by user")
-        if (s.proc) {
-          const proc = s.proc
-          const acpSid = s.acpSessionId
+      this.tasks.cancel(s)
+      s.startGeneration++
+      await this.cleanupSession(s, async () => {
+        await this.handleInterrupt(sessionID, kind === "full" ? "Session reset by user" : "Session reset for handoff")
+        const hung = kind === "handoff" && s.settlingPrompt && await Effect.runPromise(promptTimedOut(s.settlingPrompt))
+        const proc = s.proc
+        const acpSid = s.acpSessionId
+        s.acpSessionId = undefined
+        if (proc && (kind === "full" || hung)) {
           this.intentionallyDisposed.add(proc)
           s.proc = undefined
-          s.acpSessionId = undefined
-          if (acpSid) await proc.closeSession(acpSid)
-          await proc.dispose()
-          this.activeProcs.delete(proc)
+          try {
+            if (acpSid && !hung && !proc.isClosed) await proc.closeSession(acpSid)
+          } finally {
+            this.activeProcs.delete(proc)
+            if (!proc.isClosed) await proc.dispose()
+          }
+        } else if (proc && !proc.isClosed && acpSid) {
+          await proc.closeSession(acpSid).catch(() => {})
         }
-        s.acpSessionId = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
@@ -1184,12 +1189,8 @@ export class SessionBridgeManager {
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
-        this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
-      } finally {
-        if (s.resetLock === resetGate) s.resetLock = undefined
-        releaseReset()
-      }
+      })
     }
     this.notifyChanged(sessionID)
     return this.getState(sessionID)
@@ -1198,97 +1199,10 @@ export class SessionBridgeManager {
   async deleteSession(sessionID: string): Promise<void> {
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
-    if (s && !s.activeTurn && !s.startLock) {
+    if (s && !s.activeTurn && !s.starting && !s.cleanup) {
       this.sessions.delete(sessionID)
     }
     this.notifyChanged(sessionID)
-  }
-
-  /**
-   * Soft reset for model-switch handoffs: closes the old ACP session
-   * server-side but KEEPS the live `agy` proc (no respawn, no re-auth).
-   * The next turn creates a fresh ACP session on the same proc with the
-   * current tools and restores history via the plain-text handoff.
-   * Full `resetSession` (proc dispose) remains for user resets, mode flips,
-   * and error recovery.
-   */
-  async softResetForHandoff(sessionID: string): Promise<SessionPublicState> {
-    const s = this.sessions.get(sessionID)
-    if (s) {
-      let releaseReset!: () => void
-      const resetGate = new Promise<void>((r) => {
-        releaseReset = r
-      })
-      const prevReset = s.resetLock
-      s.resetLock = resetGate
-      this.untrackWarmedIdle(sessionID)
-      try {
-        if (prevReset) {
-          try {
-            await prevReset
-          } catch {}
-        }
-        s.startGeneration++
-        const inFlight = s.startLock
-        if (inFlight) {
-          try {
-            await inFlight
-          } catch {}
-        }
-        await this.handleInterrupt(sessionID, "Session reset for handoff")
-        const settling = s.settlingPrompt
-        if (settling) {
-          let settleTimer: ReturnType<typeof setTimeout> | undefined
-          const hung = await Promise.race([
-            settling.then(
-              () => false,
-              () => false,
-            ),
-            new Promise<true>((resolve) => {
-              settleTimer = setTimeout(() => resolve(true), SETTLING_PROMPT_TIMEOUT_MS)
-            }),
-          ])
-          if (settleTimer) clearTimeout(settleTimer)
-          if (hung) {
-            const wedged = s.proc
-            if (wedged && !wedged.isClosed) {
-              this.intentionallyDisposed.add(wedged)
-              this.activeProcs.delete(wedged)
-              try {
-                await wedged.dispose()
-              } catch {}
-            } else if (wedged) {
-              this.activeProcs.delete(wedged)
-            }
-            s.proc = undefined
-            s.acpSessionId = undefined
-            if (s.settlingPrompt === settling) s.settlingPrompt = undefined
-          }
-        }
-        if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-          try {
-            await s.proc.closeSession(s.acpSessionId)
-          } catch {}
-        }
-        s.acpSessionId = undefined
-        s.acpToolsSignature = undefined
-        s.lastModelId = undefined
-        s.lastModeApplied = undefined
-        s.lastTitleSent = undefined
-        s.titleUpdating = undefined
-        s.lastError = null
-        s.pendingFreshHandoff = undefined
-        s.pendingPreambleSessionId = undefined
-        s.settlingPrompt = undefined
-        this.untrackWarmedIdle(sessionID)
-        await this.runStorageRemove(sessionID)
-      } finally {
-        if (s.resetLock === resetGate) s.resetLock = undefined
-        releaseReset!()
-      }
-    }
-    this.notifyChanged(sessionID)
-    return this.getState(sessionID)
   }
 
   async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
@@ -1357,10 +1271,7 @@ export class SessionBridgeManager {
   }
 
   private rejectPendingCalls(turn: ActiveTurn, text: string) {
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
-    }
+    this.tasks.cancel(turn)
     for (const call of turn.pendingMcpCalls.values()) {
       call.abortCleanup?.()
       if (call.resolved) continue
@@ -1418,12 +1329,7 @@ export class SessionBridgeManager {
   async disposeAll(): Promise<void> {
     this.disposed = true
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
-    const warmLock = this.warmSpareLock
-    if (warmLock) {
-      try {
-        await warmLock
-      } catch {}
-    }
+    await Effect.runPromise(this.tasks.awaitWarm)
     const spare = this.warmSpare
     if (spare) {
       this.warmSpare = undefined
@@ -1435,7 +1341,7 @@ export class SessionBridgeManager {
     }
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
-      clearTimeout(s.idleTimer)
+      this.tasks.cancel(s)
       if (s.activeTurn) {
         this.finishTurnCleanStop(
           s,
@@ -1448,6 +1354,7 @@ export class SessionBridgeManager {
       }
     }
     const relayStopped = this.mcpRelay.stop().catch(() => {})
+    await Promise.all(snapshot.map(s => s.cleanup && Effect.runPromise(Deferred.await(s.cleanup))))
     const disposeJobs: Promise<void>[] = []
     for (const s of snapshot) {
       if (s.proc) {
@@ -1481,11 +1388,12 @@ export class SessionBridgeManager {
         } catch {}
       }),
     )
+    await Promise.all(snapshot.map(s => s.starting && Effect.runPromise(Deferred.await(s.starting).pipe(Effect.ignore))))
     this.activeProcs.clear()
     this.sessions.clear()
     this.warmedIdleSessions.length = 0
     await relayStopped
-    await Effect.runPromise(FiberSet.awaitEmpty(this.writes).pipe(Effect.ensuring(Scope.close(this.scope, Exit.void))))
+    await Effect.runPromise(this.tasks.drain.pipe(Effect.ensuring(Scope.close(this.scope, Exit.void))))
   }
 
   private notifyChanged(sessionID: string): void {
@@ -1507,7 +1415,7 @@ export class SessionBridgeManager {
     const id = typeof stored === "string" ? stored : stored?.sessionId
     if (!id || !await this.matchesHistory(source, id, setup.cwd, codeMode, prompt, agent)) return
     const changed = () => this.disposed || this.sessions.get(source) !== parent || parent && (
-      parent.activeTurn || parent.startLock || parent.resetLock || parent.foregroundCount || hasRunningBackgroundCommand(parent)
+      parent.activeTurn || parent.starting || parent.cleanup || parent.foregroundCount || hasRunningBackgroundCommand(parent)
       || (parent.acpSessionId && parent.acpSessionId !== id))
     if (changed()) return
     try {
@@ -1565,189 +1473,55 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private async ensureAcpSession(
-    s: BridgeSession,
-    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean; readonly guidance?: CodeModeGuidance; readonly prompt?: LanguageModelV3Prompt; readonly skipFork?: boolean },
-  ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
-    if (this.disposed) throw new PluginDisposedError()
-    // Join in-flight work instead of fanning out: every waiter that survives a
-    // superseded lock re-reads state, so only one spawner ever exists and no
-    // orphan procs are left behind. Each continue follows a settled await, so
-    // the loop always terminates (return or single-spawner break).
+  private async ensureAcpSession(s: BridgeSession, opts?: StartOptions): Promise<StartedSession> {
     for (;;) {
       if (this.disposed) throw new PluginDisposedError()
-      // A reset in progress tears down proc + storage; wait for its completion
-      // barrier before reading storage or spawning a replacement.
-      const reset = s.resetLock
-      if (reset) {
-        try {
-          await reset
-        } catch {}
+      if (s.cleanup) {
+        await Effect.runPromise(Deferred.await(s.cleanup))
         continue
       }
-      const lock = s.startLock
-      if (lock) {
-        try {
-          await lock
-        } catch (err) {
-          if (!(err instanceof StaleAcpStartError)) throw err
+      try {
+        if (s.starting) {
+          await Effect.runPromise(Deferred.await(s.starting))
+          continue
         }
-        continue
+        const starting = Deferred.makeUnsafe<void, unknown>()
+        s.starting = starting
+        const start = Effect.tryPromise({ try: () => this.startSession(s, opts), catch: cause => cause })
+        return await Effect.runPromise(s.lifecycle.withPermit(start).pipe(
+          Effect.onExit(exit => {
+            s.starting = undefined
+            return Deferred.done(starting, Exit.asVoid(exit))
+          }),
+        ))
+      } catch (err) {
+        if (!(err instanceof StaleAcpStartError) || opts?.retryOnStale === false || this.disposed) throw err
       }
-      if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-        // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
-        // now serves a different tool set than the session was created with
-        // (warmed empty list, or mid-session tool/agent change), refresh the
-        // ACP session on the SAME proc (no extra spawn) with the correct tools.
-        // freshSession=true arms the plain-text handoff so history is preserved.
-        const guidance = s.codeModeEnabled ? opts?.guidance : undefined
-        const appendKey = appendKeyFor(s.proc, guidance)
-        if (!hasRunningBackgroundCommand(s) && s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, appendKey)) {
-          const proc = s.proc
-          const staleId = s.acpSessionId
-          if (s.codeModeEnabled) await this.mcpRelay.start()
-          if (this.disposed) throw new PluginDisposedError()
-          const relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          const mcpServers = s.codeModeEnabled
-            ? [
-                {
-                  type: "http" as const,
-                  name: "opencode",
-                  url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(s.sessionID),
-                },
-              ]
-            : []
-          try {
-            if (!proc.isClosed && staleId) {
-              await proc.closeSession(staleId).catch(() => {})
-            }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) })
-            if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
-            s.acpSessionId = String(res.sessionId)
-            s.pendingPreambleSessionId = s.acpSessionId
-            s.recovery = "Started a new agy conversation because the session tools or instructions changed."
-            s.installedAppendKey = appendKey
-            s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
-            s.lastModelId = undefined
-            s.lastModeApplied = undefined
-            s.lastError = null
-            if (s.mode !== "default") {
-              await proc.setMode(s.acpSessionId, s.mode)
-              s.lastModeApplied = s.mode
-            }
-            await this.runStorageSet(s.sessionID, s.acpSessionId, appendKey)
-            this.notifyChanged(s.sessionID)
-            return { proc, acpSessionId: s.acpSessionId, freshSession: true }
-          } catch (error) {
-            s.acpSessionId = undefined
-            s.acpToolsSignature = undefined
-            s.lastModelId = undefined
-            s.lastModeApplied = undefined
-            throw error
-          }
-        } else {
-          return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
-        }
-      }
-      break
     }
+  }
+
+  private async startSession(s: BridgeSession, opts?: StartOptions): Promise<StartedSession> {
     if (this.disposed) throw new PluginDisposedError()
-
-    // Capture the mode/generation up front: a concurrent setCodeMode() /
-    // resetSession() invalidates this start before it installs s.proc.
-    const startCodeMode = s.codeModeEnabled
     const startGeneration = s.startGeneration
-    // Re-checked after every await below: an invalidation landing mid-start
-    // must abort before any further side effects (spawn, storage read, resume,
-    // session/new), not just before install.
     const throwIfStale = () => {
-      if (s.startGeneration !== startGeneration || s.codeModeEnabled !== startCodeMode) {
-        throw new StaleAcpStartError()
-      }
+      if (this.disposed) throw new PluginDisposedError()
+      if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
     }
-    let freshSession = false
-    // Boxed so the adoption below survives analysis: assignments made inside
-    // the start closure are invisible to outer control-flow narrowing, which
-    // would otherwise shrink a plain `let` to its `undefined` initializer.
-    const adoption: { winner?: { proc: AcpProcess; acpSessionId: string } } = {}
-    const startPromise = (async () => {
-      let parentID: string | undefined
-      try {
-        const info = await Effect.runPromise(
-          this.ctx.session.get({ sessionID: s.sessionID as any }),
-        )
-        s.isChild = !!info.parentID
-        if (info?.fork?.sessionID && info.fork.sessionID !== s.sessionID) parentID = info.fork.sessionID
-        const dir = (info as any)?.location?.directory ?? (info as any)?.directory
-        if (typeof dir === "string" && dir.length > 0) {
-          s.cwd = dir
-        }
-      } catch {}
-
-      if (this.disposed) throw new PluginDisposedError()
-      if (parentID && opts?.markFreshHandoff && !opts.prompt) throw new StaleAcpStartError()
-      const codeModeEnabled = s.codeModeEnabled
-      let relayUrl = ""
-      if (codeModeEnabled) {
-        await this.mcpRelay.start()
+    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+      // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
+      // now serves a different tool set than the session was created with
+      // (warmed empty list, or mid-session tool/agent change), refresh the
+      // ACP session on the SAME proc (no extra spawn) with the correct tools.
+      // freshSession=true arms the plain-text handoff so history is preserved.
+      const guidance = s.codeModeEnabled ? opts?.guidance : undefined
+      const appendKey = appendKeyFor(s.proc, guidance)
+      if (!hasRunningBackgroundCommand(s) && s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, appendKey)) {
+        const proc = s.proc
+        const staleId = s.acpSessionId
+        if (s.codeModeEnabled) await this.mcpRelay.start()
         if (this.disposed) throw new PluginDisposedError()
-        relayUrl = this.mcpRelay.urlForSession(s.sessionID)
-      }
-      if (this.disposed) throw new PluginDisposedError()
-      throwIfStale()
-
-      let disposedByBridge = false
-      // Reuse the session's live proc when it survived a soft handoff reset
-      // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
-      // claim a pre-warmed spare when it matches this session's cwd (already
-      // initialize()d + authenticate()d for Code Mode). Otherwise spawn fresh.
-      let proc: AcpProcess
-      let claimedSpare = false
-      let reusedLiveProc = false
-      const spare = this.warmSpare
-      if (s.proc && !s.proc.isClosed) {
-        proc = s.proc
-        reusedLiveProc = true
-      } else if (codeModeEnabled && spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
-        this.warmSpare = undefined
-        spare.holder.owner = s
-        proc = spare.proc
-        claimedSpare = true
-      } else {
-        proc = await this.createProcFn({
-          agent: codeModeEnabled ? "opencode-acp" : undefined,
-          cwd: s.cwd,
-          dangerouslySkipPermissions: false,
-          onUpdate: (sid, update) => this.handleAcpUpdate(s, update, sid),
-          onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
-          onElicitation: (params) => this.handleElicitation(s, params),
-          onExit: (code, signal, tail) => {
-            this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
-          },
-        })
-      }
-      this.activeProcs.add(proc)
-
-      try {
-        if (!claimedSpare && !reusedLiveProc) {
-          await proc.initialize()
-          if (this.disposed) throw new PluginDisposedError()
-          // Explicit ACP auth: gemini-api-key when GEMINI_API_KEY is set,
-          // else ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
-          // Benign already-authenticated errors are ignored so cached/env auth works.
-          try {
-            await proc.authenticate()
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err)
-            if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
-          }
-        }
-        if (this.disposed) throw new PluginDisposedError()
-        throwIfStale()
-        // Code Mode by default: attaches the 'opencode' MCP server.
-        // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
-        const mcpServers = codeModeEnabled
+        const relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
+        const mcpServers = s.codeModeEnabled
           ? [
               {
                 type: "http" as const,
@@ -1757,156 +1531,241 @@ export class SessionBridgeManager {
               },
             ]
           : []
-
-        const guidance = codeModeEnabled ? opts?.guidance : undefined
-        const appendKey = appendKeyFor(proc, guidance)
-        const stored = await this.runStorageGet(s.sessionID)
-        const storedId = s.acpSessionId ?? (typeof stored === "string" ? stored : stored?.sessionId)
-        const previousKey = s.acpSessionId ? s.installedAppendKey : typeof stored === "object" ? stored.appendKey : undefined
-        if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
-        if (this.disposed) throw new PluginDisposedError()
-        let res: any
-        let resumedSessionId: string | undefined
-        if (storedId && Boolean(previousKey) === Boolean(appendKey) &&
-          (!(proc.supportsFork || proc.restricted) || await this.matchesHistory(s.sessionID, storedId, s.cwd, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent))) {
-          try {
-            res = await proc.resumeSession({
-              sessionId: storedId,
-              cwd: s.cwd,
-              mcpServers,
-            })
-            // ACP allows session/resume to succeed with `{}` without echoing the sessionId.
-            if (res && typeof res === "object" && !Array.isArray(res)) {
-              resumedSessionId =
-                typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : storedId
-            }
-          } catch (err) {
-            if (s.startGeneration === startGeneration && !mayFallBackToNewSession(err)) throw new AcpResumeFailedError(err)
-            res = undefined
+        try {
+          if (!proc.isClosed && staleId) {
+            await proc.closeSession(staleId).catch(() => {})
           }
-          if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
-        }
-
-        if (this.disposed) throw new PluginDisposedError()
-        let inherited = false
-        if (!resumedSessionId) {
-          const setup = { cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) }
-          const fork = !storedId && parentID && !opts?.skipFork ? await this.forkHistory(proc, parentID, setup, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent) : undefined
-          inherited = !!fork
-          freshSession = !inherited
-          res = fork ?? await proc.newSession(setup)
-        }
-
-        const [deliveredPreambleId, cursor] = freshSession
-          ? [undefined, undefined]
-          : await Promise.all([
-              this.runPreambleDeliveredGet(s.sessionID),
-              Effect.runPromise(this.ctx.storage.get(`${CATALOG_CURSOR_KEY_PREFIX}${s.sessionID}`).pipe(
-                Effect.flatMap(decodeCatalogCursor),
-                Effect.orElseSucceed(() => undefined),
-              )),
-            ])
-        if (this.disposed) throw new PluginDisposedError()
-        // Mode flipped (or session reset) while this start was in flight:
-        // let the catch block dispose the stale proc without installing it.
-        throwIfStale()
-        if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-          // Lost a concurrent-start race after the entry check (defense in
-          // depth — the join loop above normally prevents this): dispose our
-          // just-created proc and adopt the winner instead of orphaning it.
-          disposedByBridge = true
-          this.activeProcs.delete(proc)
-          await proc.dispose()
-          adoption.winner = { proc: s.proc, acpSessionId: s.acpSessionId }
-          return
-        }
-        s.proc = proc
-        s.acpSessionId = resumedSessionId ?? String(res.sessionId)
-        s.deliveredCatalogUpdate = cursor?.sessionId === s.acpSessionId ? cursor : undefined
-        s.recovery = inherited ? "Forked the parent agy conversation." : !storedId ? undefined : !freshSession ? "Resumed the saved agy conversation."
-          : Boolean(previousKey) !== Boolean(appendKey) ? "Started a new agy conversation because the session instructions changed."
-          : "Started a new agy conversation because the saved one could not be resumed."
-        s.installedAppendKey = freshSession || inherited ? appendKey : previousKey
-        s.lastModelId = undefined
-        s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
-        if (inherited || (!freshSession && deliveredPreambleId === undefined)) {
-          // Pre-upgrade resume: sessions stored before the preamble marker
-          // existed have an id but no marker, and already own history — treat
-          // the preamble as delivered instead of injecting it mid-conversation.
-          s.pendingPreambleSessionId = undefined
-          await this.runPreambleDeliveredSet(s.sessionID, s.acpSessionId)
-        } else {
-          s.pendingPreambleSessionId =
-            freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
-        }
-        s.lastError = null
-        // A warm-driven fresh *replacement* (a stored id existed but resume
-        // failed) owns no server-side history: arm the text-handoff restore
-        // consumed by the first real turn. Persisting is deferred until that
-        // first turn consumes `pendingFreshHandoff` (see doStream): a bridge
-        // restart before turn 1 then still resumes the prior id, fails resume,
-        // and re-arms the handoff instead of silently adopting an empty fresh
-        // session with the flag lost. Brand-new warms (no prior stored id)
-        // persist immediately so LRU eviction keeps a resumable id.
-        if (freshSession && opts?.markFreshHandoff && storedId) {
-          s.pendingFreshHandoff = true
-        } else {
-          await this.runStorageSet(s.sessionID, s.acpSessionId, s.installedAppendKey)
-        }
-
-        if (hasLiveModelCatalog(res)) {
-          const live = buildModelCatalog(res)
-          if (live.length) {
-            void this.saveCatalog(mergeCatalog(live, this.cache.models), Date.now())
-            if (this.adoptCatalog() && !this.disposed) this.onCatalogChanged?.()
+          throwIfStale()
+          const res = await proc.newSession({ cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) })
+          throwIfStale()
+          if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+          s.acpSessionId = String(res.sessionId)
+          s.pendingPreambleSessionId = s.acpSessionId
+          s.recovery = "Started a new agy conversation because the session tools or instructions changed."
+          s.installedAppendKey = appendKey
+          s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
+          s.lastModelId = undefined
+          s.lastModeApplied = undefined
+          s.lastError = null
+          if (s.mode !== "default") {
+            await proc.setMode(s.acpSessionId, s.mode)
+            s.lastModeApplied = s.mode
           }
-        }
-
-        if (s.mode !== "default") {
-          await proc.setMode(s.acpSessionId, s.mode)
-          s.lastModeApplied = s.mode
-        }
-        if (this.disposed) throw new PluginDisposedError()
-      } catch (err) {
-        disposedByBridge = true
-        this.activeProcs.delete(proc)
-        this.intentionallyDisposed.add(proc)
-        if (s.proc === proc) {
-          s.proc = undefined
+          await this.runStorageSet(s.sessionID, s.acpSessionId, appendKey)
+          throwIfStale()
+          this.notifyChanged(s.sessionID)
+          return { proc, acpSessionId: s.acpSessionId, freshSession: true }
+        } catch (error) {
           s.acpSessionId = undefined
           s.acpToolsSignature = undefined
+          s.lastModelId = undefined
+          s.lastModeApplied = undefined
+          throw error
         }
-        await proc.dispose()
-        throw err
+      } else {
+        return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
       }
-    })()
+    }
 
-    s.startLock = startPromise.finally(() => {
-      s.startLock = undefined
-    })
+    let freshSession = false
+    let parentID: string | undefined
     try {
-      await s.startLock
-    } catch (err) {
-      // Our own start was superseded mid-flight (mode flip / reset): the stale
-      // proc was already disposed without being installed. Foreground turns
-      // retry once with the current mode (each retry needs a fresh
-      // invalidation, so no loop); background warms stay quiet so a reset
-      // really tears down instead of eagerly reinstalling behind it.
-      if (err instanceof StaleAcpStartError && !this.disposed) {
-        if (opts?.retryOnStale === false) throw err
-        return this.ensureAcpSession(s, opts)
+      const info = await Effect.runPromise(
+        this.ctx.session.get({ sessionID: s.sessionID as any }),
+      )
+      s.isChild = !!info.parentID
+      if (info?.fork?.sessionID && info.fork.sessionID !== s.sessionID) parentID = info.fork.sessionID
+      const dir = (info as any)?.location?.directory ?? (info as any)?.directory
+      if (typeof dir === "string" && dir.length > 0) {
+        s.cwd = dir
       }
+    } catch {}
+
+    if (this.disposed) throw new PluginDisposedError()
+    if (parentID && opts?.markFreshHandoff && !opts.prompt) throw new StaleAcpStartError()
+    const codeModeEnabled = s.codeModeEnabled
+    let relayUrl = ""
+    if (codeModeEnabled) {
+      await this.mcpRelay.start()
+      if (this.disposed) throw new PluginDisposedError()
+      relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+    }
+    throwIfStale()
+
+    let disposedByBridge = false
+    // Reuse the session's live proc when it survived a soft handoff reset
+    // (no respawn/re-auth: MCP servers attach per session/new). Otherwise
+    // claim a pre-warmed spare when it matches this session's cwd (already
+    // initialize()d + authenticate()d for Code Mode). Otherwise spawn fresh.
+    let proc: AcpProcess
+    let claimedSpare = false
+    let reusedLiveProc = false
+    const spare = this.warmSpare
+    if (s.proc && !s.proc.isClosed) {
+      proc = s.proc
+      reusedLiveProc = true
+    } else if (codeModeEnabled && spare && !spare.proc.isClosed && spare.cwd === s.cwd && !spare.holder.owner) {
+      this.warmSpare = undefined
+      spare.holder.owner = s
+      proc = spare.proc
+      claimedSpare = true
+    } else {
+      proc = await this.createProcFn({
+        agent: codeModeEnabled ? "opencode-acp" : undefined,
+        cwd: s.cwd,
+        dangerouslySkipPermissions: false,
+        onUpdate: (sid, update) => this.handleAcpUpdate(s, update, sid),
+        onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
+        onElicitation: (params) => this.handleElicitation(s, params),
+        onExit: (code, signal, tail) => {
+          this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
+        },
+      })
+    }
+    this.activeProcs.add(proc)
+
+    try {
+      throwIfStale()
+      if (!claimedSpare && !reusedLiveProc) {
+        await proc.initialize()
+        throwIfStale()
+        // Explicit ACP auth: gemini-api-key when GEMINI_API_KEY is set,
+        // else ANTIGRAVITY_ACP_AUTH_METHOD override, else oauth-personal.
+        // Benign already-authenticated errors are ignored so cached/env auth works.
+        try {
+          await proc.authenticate()
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (!/already (authenticated|logged in|signed in)/i.test(msg)) throw err
+        }
+      }
+      throwIfStale()
+      // Code Mode by default: attaches the 'opencode' MCP server.
+      // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
+      const mcpServers = codeModeEnabled
+        ? [
+            {
+              type: "http" as const,
+              name: "opencode",
+              url: relayUrl,
+              headers: this.mcpRelay.authHeaders(s.sessionID),
+            },
+          ]
+        : []
+
+      const guidance = codeModeEnabled ? opts?.guidance : undefined
+      const appendKey = appendKeyFor(proc, guidance)
+      const stored = await this.runStorageGet(s.sessionID)
+      const storedId = s.acpSessionId ?? (typeof stored === "string" ? stored : stored?.sessionId)
+      const previousKey = s.acpSessionId ? s.installedAppendKey : typeof stored === "object" ? stored.appendKey : undefined
+      throwIfStale()
+      let res: any
+      let resumedSessionId: string | undefined
+      if (storedId && Boolean(previousKey) === Boolean(appendKey) &&
+        (!(proc.supportsFork || proc.restricted) || await this.matchesHistory(s.sessionID, storedId, s.cwd, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent))) {
+        throwIfStale()
+        try {
+          res = await proc.resumeSession({
+            sessionId: storedId,
+            cwd: s.cwd,
+            mcpServers,
+          })
+          // ACP allows session/resume to succeed with `{}` without echoing the sessionId.
+          if (res && typeof res === "object" && !Array.isArray(res)) {
+            resumedSessionId =
+              typeof res.sessionId === "string" && res.sessionId.length > 0 ? res.sessionId : storedId
+          }
+        } catch (err) {
+          if (!mayFallBackToNewSession(err)) throw new AcpResumeFailedError(err)
+          res = undefined
+        }
+      }
+
+      throwIfStale()
+      let inherited = false
+      if (!resumedSessionId) {
+        const setup = { cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) }
+        const fork = !storedId && parentID && !opts?.skipFork ? await this.forkHistory(proc, parentID, setup, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent) : undefined
+        inherited = !!fork
+        freshSession = !inherited
+        throwIfStale()
+        res = fork ?? await proc.newSession(setup)
+      }
+
+      const [deliveredPreambleId, cursor] = freshSession
+        ? [undefined, undefined]
+        : await Promise.all([
+            this.runPreambleDeliveredGet(s.sessionID),
+            Effect.runPromise(this.ctx.storage.get(`${CATALOG_CURSOR_KEY_PREFIX}${s.sessionID}`).pipe(
+              Effect.flatMap(decodeCatalogCursor),
+              Effect.orElseSucceed(() => undefined),
+            )),
+          ])
+      if (this.disposed) throw new PluginDisposedError()
+      // Mode flipped (or session reset) while this start was in flight:
+      // let the catch block dispose the stale proc without installing it.
+      throwIfStale()
+      s.proc = proc
+      s.acpSessionId = resumedSessionId ?? String(res.sessionId)
+      s.deliveredCatalogUpdate = cursor?.sessionId === s.acpSessionId ? cursor : undefined
+      s.recovery = inherited ? "Forked the parent agy conversation." : !storedId ? undefined : !freshSession ? "Resumed the saved agy conversation."
+        : Boolean(previousKey) !== Boolean(appendKey) ? "Started a new agy conversation because the session instructions changed."
+        : "Started a new agy conversation because the saved one could not be resumed."
+      s.installedAppendKey = freshSession || inherited ? appendKey : previousKey
+      s.lastModelId = undefined
+      s.acpToolsSignature = acpToolsSignatureFor(s, appendKey)
+      if (inherited || (!freshSession && deliveredPreambleId === undefined)) {
+        // Pre-upgrade resume: sessions stored before the preamble marker
+        // existed have an id but no marker, and already own history — treat
+        // the preamble as delivered instead of injecting it mid-conversation.
+        s.pendingPreambleSessionId = undefined
+        await this.runPreambleDeliveredSet(s.sessionID, s.acpSessionId)
+      } else {
+        s.pendingPreambleSessionId =
+          freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
+      }
+      s.lastError = null
+      // A warm-driven fresh *replacement* (a stored id existed but resume
+      // failed) owns no server-side history: arm the text-handoff restore
+      // consumed by the first real turn. Persisting is deferred until that
+      // first turn consumes `pendingFreshHandoff` (see doStream): a bridge
+      // restart before turn 1 then still resumes the prior id, fails resume,
+      // and re-arms the handoff instead of silently adopting an empty fresh
+      // session with the flag lost. Brand-new warms (no prior stored id)
+      // persist immediately so LRU eviction keeps a resumable id.
+      if (freshSession && opts?.markFreshHandoff && storedId) {
+        s.pendingFreshHandoff = true
+      } else {
+        await this.runStorageSet(s.sessionID, s.acpSessionId, s.installedAppendKey)
+      }
+
+      if (hasLiveModelCatalog(res)) {
+        const live = buildModelCatalog(res)
+        if (live.length) {
+          void this.saveCatalog(mergeCatalog(live, this.cache.models), Date.now())
+          if (this.adoptCatalog() && !this.disposed) this.onCatalogChanged?.()
+        }
+      }
+
+      if (s.mode !== "default") {
+        await proc.setMode(s.acpSessionId, s.mode)
+        s.lastModeApplied = s.mode
+      }
+      if (this.disposed) throw new PluginDisposedError()
+    } catch (err) {
+      disposedByBridge = true
+      this.activeProcs.delete(proc)
+      this.intentionallyDisposed.add(proc)
+      if (s.proc === proc) {
+        s.proc = undefined
+        s.acpSessionId = undefined
+        s.acpToolsSignature = undefined
+      }
+      await proc.dispose()
       throw err
     }
-    // Adopted a concurrent winner that installed while we were in flight
-    // (defense-in-depth; the join loop above normally prevents this).
-    const winner = adoption.winner
-    if (winner) {
-      if (this.disposed) throw new PluginDisposedError()
-      this.notifyChanged(s.sessionID)
-      return { proc: winner.proc, acpSessionId: winner.acpSessionId, freshSession: false }
-    }
-    if (this.disposed || !s.proc || !s.acpSessionId) {
+    throwIfStale()
+    if (!s.proc || !s.acpSessionId) {
       throw new PluginDisposedError()
     }
     this.notifyChanged(s.sessionID)
@@ -1940,10 +1799,7 @@ export class SessionBridgeManager {
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
-      if (turn.flushTimer) {
-        clearTimeout(turn.flushTimer)
-        turn.flushTimer = undefined
-      }
+      this.tasks.cancel(turn)
       this.finishControllerWithError(
         turn,
         new Error(s.lastError),
@@ -2199,7 +2055,7 @@ export class SessionBridgeManager {
           })
         }
       }
-      const timeout = setTimeout(() => {
+      this.tasks.schedule(entry, Effect.delay(Effect.sync(() => {
         if (entry.resolved || s.activeTurn !== turn) return
         entry.abortCleanup?.()
         entry.abortCleanup = undefined
@@ -2211,24 +2067,20 @@ export class SessionBridgeManager {
         }
         entry.deferred = true
         resolve({ content: [{ type: "text", text: "Still running in OpenCode. Do not repeat this call. The result will accompany the next message." }] })
-      }, 170_000)
-      timeout.unref?.()
+      }), "170 seconds"))
       signal.addEventListener("abort", onAbort, { once: true })
       entry.abortCleanup = () => {
-        clearTimeout(timeout)
+        this.tasks.cancel(entry)
         signal.removeEventListener("abort", onAbort)
       }
 
+      if (signal.aborted) return onAbort()
       this.scheduleFlushToolCalls(s, turn)
     })
   }
 
   private scheduleFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.flushTimer) clearTimeout(turn.flushTimer)
-    turn.flushTimer = setTimeout(() => {
-      turn.flushTimer = undefined
-      this.tryFlushToolCalls(s, turn)
-    }, 60)
+    this.tasks.schedule(turn, Effect.delay(Effect.sync(() => this.tryFlushToolCalls(s, turn)), "60 millis"))
   }
 
   private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
@@ -2438,7 +2290,7 @@ export class SessionBridgeManager {
         // Only replace OpenCode's placeholder title, never one the user set, and remember the
         // suggestion only once the update succeeded so a failed update can be retried.
         s.titleUpdating = true
-        this.notify(
+        this.tasks.notify(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
               if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) {
@@ -2470,7 +2322,7 @@ export class SessionBridgeManager {
       if (isTerminalToolStatus(update.status)) {
         background.calls.delete(update.toolCallId)
         const description = `Antigravity background command ${update.toolCallId}: ${update.status}`
-        this.notify(this.ctx.session.synthetic({
+        this.tasks.notify(this.ctx.session.synthetic({
           sessionID: s.sessionID as any,
           text: description,
           description,
@@ -2685,10 +2537,7 @@ export class SessionBridgeManager {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.flushTimer) {
-      clearTimeout(turn.flushTimer)
-      turn.flushTimer = undefined
-    }
+    this.tasks.cancel(turn)
     for (const call of turn.pendingMcpCalls.values()) {
       if (!call.resolved) {
         call.resolved = true
@@ -2909,8 +2758,7 @@ export class SessionBridgeManager {
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
         if (["compaction", "generate", "title"].includes(hdrs["x-opencode-request-kind"] ?? "")) return bridge.summarize(modelID, variant, options)
         const s = bridge.getOrCreateSession(sessionID)
-        clearTimeout(s.idleTimer)
-        s.idleTimer = undefined
+        bridge.tasks.cancel(s)
 
         if ((hdrs["x-opencode-request-kind"] === "primary" || options.toolChoice || options.tools) && s.contextSnapshot) {
           const choice = options.toolChoice
@@ -2986,7 +2834,7 @@ export class SessionBridgeManager {
                 } else if (existingTurn.promptResult) {
                   bridge.finalizeTurnStop(s, existingTurn)
                 }
-              } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
+              } else if (!bridge.tasks.scheduled(existingTurn) && existingTurn.pendingMcpCalls.size > 0) {
                 bridge.scheduleFlushToolCalls(s, existingTurn)
               }
             })
@@ -3047,17 +2895,7 @@ export class SessionBridgeManager {
         const settlingProc = s.proc
         const settlingGeneration = s.startGeneration
         if (settling) {
-          let settleTimer: ReturnType<typeof setTimeout> | undefined
-          const hung = await Promise.race([
-            settling.then(
-              () => false,
-              () => false,
-            ),
-            new Promise<true>((resolve) => {
-              settleTimer = setTimeout(() => resolve(true), SETTLING_PROMPT_TIMEOUT_MS)
-            }),
-          ])
-          if (settleTimer) clearTimeout(settleTimer)
+          const hung = await Effect.runPromise(promptTimedOut(settling))
           if (hung) {
             if (
               settlingProc &&
@@ -3310,10 +3148,7 @@ export class SessionBridgeManager {
                 turn.errorTail = undefined
                 turn.promptSettled = true
                 s.lastError = null
-                if (turn.flushTimer) {
-                  clearTimeout(turn.flushTimer)
-                  turn.flushTimer = undefined
-                }
+                bridge.tasks.cancel(turn)
                 for (const [id, call] of turn.pendingMcpCalls) {
                   if (call.emittedToOpenCode || call.userQuestion) continue
                   turn.pendingMcpCalls.delete(id)
