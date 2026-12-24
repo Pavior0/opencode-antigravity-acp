@@ -3618,6 +3618,65 @@ describe("Token/context window usage reporting", () => {
     }
   })
 
+  test("reports cooldown as a declared RPC failure without reloading providers", async () => {
+    let reloads = 0
+    let invoke: (() => Effect.Effect<unknown, unknown>) | undefined
+    const ctx = makeMockCtx({ "antigravity-acp:cooldown:global": { until: Date.now() + 60_000 } })
+    ctx.session.hook = () => Effect.void
+    ctx.provider = { transform: () => Effect.void, reload: () => Effect.sync(() => { reloads++ }) }
+    ctx.aisdk = { hook: () => Effect.void }
+    ctx.event = { subscribe: () => Stream.empty }
+    ctx.rpc = { register: (definition, handlers) => {
+      invoke = () => handlers.reloadModels({}, {
+        error: (type, message, data) => {
+          expect(Object.hasOwn(definition.methods.reloadModels.errors, type)).toBe(true)
+          return { type, message, data }
+        },
+      })
+      return Effect.void
+    } }
+    const failure = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* plugin.effect(ctx)
+      if (!invoke) throw new Error("missing reloadModels")
+      return yield* Effect.flip(invoke())
+    })))
+    expect(failure).toMatchObject({ type: "acp.cooldown", message: expect.stringContaining("cooldown") })
+    expect(reloads).toBe(0)
+  })
+
+  test("unload drains pending cooldown writes and a shorter wait cannot overwrite a longer one", async () => {
+    const ctx = makeMockCtx()
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const set = ctx.storage.set
+    const events: string[] = []
+    ctx.storage.set = (key, value) => Effect.gen(function* () {
+      started.resolve()
+      yield* Effect.promise(() => release.promise)
+      yield* set(key, value)
+      events.push("written")
+    })
+    const first = new SessionBridgeManager(ctx, ".")
+    const second = new SessionBridgeManager(ctx, ".")
+    const long = (first as any).tripCircuitBreaker("quota_exceeded", "gemini", 3600)
+    await started.promise
+    ;(second as any).tripCircuitBreaker("rate_limit_exceeded", "gemini", 90)
+    const closed = Promise.all([first.disposeAll(), second.disposeAll()]).then(() => events.push("closed"))
+    release.resolve()
+    await closed
+    expect(events).toEqual(["written", "closed"])
+    const restored = new SessionBridgeManager(ctx, ".")
+    try {
+      const { stream } = await restored.createLanguageModel("gemini-helium").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
+      })
+      expect((await readAllParts(stream)).at(-1)?.finishReason.raw).toBe("circuit_open")
+      expect(await Effect.runPromise(ctx.storage.get("antigravity-acp:cooldown:gemini"))).toMatchObject({ until: long.until })
+    } finally {
+      await restored.disposeAll()
+    }
+  })
+
   test("persists a server-directed wait across reload without prompting again", async () => {
     const ctx = makeMockCtx()
     let calls = 0

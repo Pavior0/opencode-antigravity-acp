@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/effect"
-import { Effect, Stream } from "effect"
+import { Effect, FiberSet, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
@@ -16,7 +16,11 @@ import {
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
 import { AcpRpc } from "./rpc.js"
-import { SessionBridgeManager } from "./session-bridge.js"
+import { DiscoveryCooldown, SessionBridgeManager } from "./session-bridge.js"
+
+function rpcMessage(cause: unknown) {
+  return cause instanceof Error ? cause.message : "Antigravity ACP operation failed."
+}
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -73,9 +77,10 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      const reload = yield* FiberSet.makeRuntime()
       const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
         onCatalogChanged: () => {
-          Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+          reload(ctx.provider.reload().pipe(Effect.ignore))
         },
       })
 
@@ -244,42 +249,55 @@ export default Plugin.define({
           const { sessionID } = input as { sessionID: string }
           return Effect.sync(() => bridge.getState(sessionID))
         },
-        setMode: (input) => {
+        setMode: (input, { error }) => {
           const { sessionID, mode } = input as {
             sessionID: string
             mode: "auto" | "accept-edits" | "default" | "plan"
           }
-          return Effect.promise(() => bridge.setMode(sessionID, mode))
+          return Effect.tryPromise({
+            try: () => bridge.setMode(sessionID, mode),
+            catch: cause => error("acp.failed", rpcMessage(cause), null),
+          })
         },
-        setCodeMode: (input) => {
+        setCodeMode: (input, { error }) => {
           const { sessionID, codeModeEnabled } = input as {
             sessionID: string
             codeModeEnabled: boolean
           }
-          return Effect.promise(() => bridge.setCodeMode(sessionID, codeModeEnabled))
+          return Effect.tryPromise({
+            try: () => bridge.setCodeMode(sessionID, codeModeEnabled),
+            catch: cause => error("acp.failed", rpcMessage(cause), null),
+          })
         },
-        resetSession: (input) => {
+        resetSession: (input, { error }) => {
           const { sessionID } = input as { sessionID: string }
-          return Effect.promise(() => bridge.resetSession(sessionID))
+          return Effect.tryPromise({
+            try: () => bridge.resetSession(sessionID),
+            catch: cause => error("acp.failed", rpcMessage(cause), null),
+          })
         },
-        warmSession: (input) => {
+        warmSession: (input, { error }) => {
           const { sessionID } = input as { sessionID?: string }
-          return Effect.promise(() => bridge.warmSession(sessionID))
+          return Effect.tryPromise({
+            try: () => bridge.warmSession(sessionID),
+            catch: cause => error("acp.failed", rpcMessage(cause), null),
+          })
         },
-        reloadModels: () =>
+        reloadModels: (_, { error }) =>
           Effect.gen(function* () {
-            const { models } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
-            yield* ctx.provider.reload()
+            const { models } = yield* Effect.tryPromise({
+              try: () => bridge.refreshModels({ force: true }),
+              catch: cause => cause instanceof DiscoveryCooldown
+                ? error("acp.cooldown", cause.message, null)
+                : error("acp.failed", rpcMessage(cause), null),
+            })
+            yield* ctx.provider.reload().pipe(Effect.mapError(cause => error("acp.failed", rpcMessage(cause), null)))
             return { modelCount: models.length }
-          }).pipe(Effect.orDie),
+          }),
       })
 
       if (cacheStatus.stale) {
-        yield* Effect.forkScoped(
-          Effect.promise(() => bridge.refreshModelsInBackground()).pipe(
-            Effect.catch(() => Effect.void),
-          ),
-        )
+        yield* Effect.forkScoped(Effect.promise(() => bridge.refreshModelsInBackground()))
       }
 
       yield* ctx.session.hook("experimental.idle", ({ sessionID, background }) =>
@@ -298,7 +316,7 @@ export default Plugin.define({
               if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
                 return Effect.void
               }
-              return Effect.promise(async () => {
+              return Effect.tryPromise(async () => {
                 if (evt.type === "session.deleted") {
                   await bridge.deleteSession(sid)
                   return
@@ -309,7 +327,7 @@ export default Plugin.define({
                     ? "Interrupted by user"
                     : evt.type === "session.execution.failed" ? "Session execution failed" : undefined,
                 )
-              })
+              }).pipe(Effect.catch(() => Effect.logWarning("Antigravity session cleanup failed", { event: evt.type })))
             }),
             Effect.catch(() => Effect.void),
           ),

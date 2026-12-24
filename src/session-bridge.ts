@@ -10,7 +10,7 @@ import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
-import { Effect, Option, Schema } from "effect"
+import { Effect, Exit, FiberSet, Option, Schema, Scope, Semaphore } from "effect"
 import {
   AcpProcess,
   AgyNotFoundError,
@@ -261,6 +261,16 @@ class AcpResumeFailedError extends Error {
 const MAX_IDLE_WARMED_SESSIONS = 2
 
 export type QuotaBucket = "claude-gpt" | "gemini" | "other"
+
+export class DiscoveryCooldown extends Schema.TaggedError<DiscoveryCooldown>()("DiscoveryCooldown", {}) {
+  override get message() { return "Antigravity model discovery blocked by cooldown. The cached catalog is unchanged." }
+}
+
+const cooldownWrites = Semaphore.makeUnsafe(1)
+const decodeCooldown = Schema.decodeUnknownOption(Schema.Struct({
+  until: Schema.Finite,
+  reason: Schema.optional(Schema.String),
+}))
 
 type CooldownBucket = QuotaBucket | "global"
 
@@ -573,7 +583,10 @@ export class SessionBridgeManager {
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess | Promise<AcpProcess>
   private cooldownsByBucket = new Map<CooldownBucket, { until: number; reason: string }>()
-  private cooldownLoadPromise?: Promise<void> | null
+  private readonly scope = Scope.makeUnsafe()
+  private readonly writes = Effect.runSync(FiberSet.make<void, never>().pipe(Scope.provide(this.scope)))
+  private readonly write = Effect.runSync(FiberSet.runtime(this.writes)())
+  private readonly notify = Effect.runSync(FiberSet.makeRuntime().pipe(Scope.provide(this.scope)))
   private disposed = false
   private activeProcs = new Set<AcpProcess>()
   private intentionallyDisposed = new WeakSet<AcpProcess>()
@@ -673,7 +686,7 @@ export class SessionBridgeManager {
     const cache = this.cache
     if (options?.force || !cache.models || Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS) {
       await this.loadPersistedCooldown()
-      if (this.isCircuitOpen()) throw new Error("Antigravity model discovery blocked by cooldown. The cached catalog is unchanged.")
+      if (this.isCircuitOpen()) throw new DiscoveryCooldown()
       const revision = cache.revision
       cache.discovering ??= this.discoverModelsFn(this.defaultCwd).then(async live => {
         if (live.length && cache.revision === revision) await this.saveCatalog(mergeCatalog(live, cache.models), Date.now())
@@ -733,53 +746,34 @@ export class SessionBridgeManager {
     return this.sessions.has(sessionID)
   }
 
-  /**
-   * Loads persisted per-bucket cooldowns once and shares the in-flight read:
-   * concurrent callers await the same promise, so nobody proceeds on a
-   * half-hydrated map and the storage read happens exactly once.
-   */
-  private loadPersistedCooldown(): Promise<void> {
-    if (!this.cooldownLoadPromise) {
-      this.cooldownLoadPromise = (async () => {
-        const read = async (key: string): Promise<unknown> => {
-          try {
-            return await Effect.runPromise(this.ctx.storage.get(key))
-          } catch {
-            return undefined
-          }
+  private readonly readCooldowns = Effect.runSync(Effect.cached(Effect.forEach(
+    [undefined, ...COOLDOWN_BUCKETS],
+    bucket => {
+      const key = bucket ? `${COOLDOWN_STORAGE_KEY}:${bucket}` : COOLDOWN_STORAGE_KEY
+      return this.ctx.storage.get(key).pipe(Effect.map(raw => {
+        const entry = decodeCooldown(raw)
+        if (Option.isNone(entry)) return
+        const { until, reason } = entry.value
+        const target = bucket ?? "global"
+        if (until > Date.now() && until > (this.cooldownsByBucket.get(target)?.until ?? 0)) {
+          this.cooldownsByBucket.set(target, { until, reason: reason ?? "upstream error" })
         }
-        const applyRecord = (bucket: CooldownBucket, val: unknown) => {
-          if (val && typeof val === "object") {
-            const { until, reason } = val as { readonly until?: unknown; readonly reason?: unknown }
-            if (typeof until === "number" && until > Date.now()) {
-              const cur = this.cooldownsByBucket.get(bucket)
-              if (!cur || until > cur.until) {
-                this.cooldownsByBucket.set(bucket, {
-                  until,
-                  reason: typeof reason === "string" ? reason : "upstream error",
-                })
-              }
-            }
-          }
-        }
-        // Legacy single-key shape (pre-bucket) migrates into the global bucket.
-        applyRecord("global", await read(COOLDOWN_STORAGE_KEY))
-        for (const bucket of COOLDOWN_BUCKETS) {
-          applyRecord(bucket, await read(`${COOLDOWN_STORAGE_KEY}:${bucket}`))
-        }
-      })()
-    }
-    return this.cooldownLoadPromise
+      }))
+    },
+    { discard: true },
+  )))
+
+  private loadPersistedCooldown() {
+    return Effect.runPromise(this.readCooldowns)
   }
 
-  private persistCooldownForBucket(bucket: CooldownBucket, until: number, reason: string): void {
-    try {
-      Effect.runFork(
-        this.ctx.storage
-          .set(`${COOLDOWN_STORAGE_KEY}:${bucket}`, { until, reason })
-          .pipe(Effect.catch(() => Effect.void)),
-      )
-    } catch {}
+  private persistCooldownForBucket(bucket: CooldownBucket, until: number, reason: string) {
+    const key = `${COOLDOWN_STORAGE_KEY}:${bucket}`
+    this.write(cooldownWrites.withPermit(Effect.gen({ self: this }, function* () {
+      const saved = decodeCooldown(yield* this.ctx.storage.get(key))
+      if (Option.isSome(saved) && saved.value.until >= until) return
+      yield* this.ctx.storage.set(key, { until, reason })
+    })).pipe(Effect.catchCause(() => Effect.logError("Could not persist Antigravity cooldown", { bucket }))))
   }
 
   private tripCircuitBreaker(
@@ -903,10 +897,8 @@ export class SessionBridgeManager {
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
     if (this.disposed) return this.getState(sessionID ?? "")
     this.checkIdentity()
-    try {
-      await this.loadPersistedCooldown()
-    } catch {}
-    if (this.isCircuitOpen()) return this.getState(sessionID ?? "")
+    await this.loadPersistedCooldown()
+    if (this.disposed || this.isCircuitOpen()) return this.getState(sessionID ?? "")
     if (sessionID && sessionID.length > 0) {
       const s = this.getOrCreateSession(sessionID)
       if (!s.proc && !s.startLock && (typeof await this.runStorageGet(sessionID) === "object" ||
@@ -1493,6 +1485,7 @@ export class SessionBridgeManager {
     this.sessions.clear()
     this.warmedIdleSessions.length = 0
     await relayStopped
+    await Effect.runPromise(FiberSet.awaitEmpty(this.writes).pipe(Effect.ensuring(Scope.close(this.scope, Exit.void))))
   }
 
   private notifyChanged(sessionID: string): void {
@@ -2445,7 +2438,7 @@ export class SessionBridgeManager {
         // Only replace OpenCode's placeholder title, never one the user set, and remember the
         // suggestion only once the update succeeded so a failed update can be retried.
         s.titleUpdating = true
-        Effect.runFork(
+        this.notify(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
               if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) {
@@ -2477,7 +2470,7 @@ export class SessionBridgeManager {
       if (isTerminalToolStatus(update.status)) {
         background.calls.delete(update.toolCallId)
         const description = `Antigravity background command ${update.toolCallId}: ${update.status}`
-        Effect.runFork(this.ctx.session.synthetic({
+        this.notify(this.ctx.session.synthetic({
           sessionID: s.sessionID as any,
           text: description,
           description,

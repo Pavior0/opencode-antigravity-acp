@@ -59,6 +59,8 @@ const stateSchema = {
   additionalProperties: false,
 } as const
 
+const errors = { "acp.failed": { type: "null" } } as const
+
 export const AcpRpc = Rpc.define({
   id: "antigravity-acp",
   methods: {
@@ -67,6 +69,7 @@ export const AcpRpc = Rpc.define({
       output: stateSchema,
     },
     setMode: {
+      errors,
       input: {
         type: "object",
         properties: {
@@ -79,6 +82,7 @@ export const AcpRpc = Rpc.define({
       output: stateSchema,
     },
     setCodeMode: {
+      errors,
       input: {
         type: "object",
         properties: {
@@ -91,10 +95,12 @@ export const AcpRpc = Rpc.define({
       output: stateSchema,
     },
     resetSession: {
+      errors,
       input: sessionIdSchema,
       output: stateSchema,
     },
     warmSession: {
+      errors,
       input: {
         type: "object",
         properties: {
@@ -105,6 +111,7 @@ export const AcpRpc = Rpc.define({
       output: stateSchema,
     },
     reloadModels: {
+      errors: { ...errors, "acp.cooldown": { type: "null" } },
       input: {
         type: "object",
         properties: {},
