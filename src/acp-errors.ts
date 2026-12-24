@@ -1,16 +1,17 @@
 import { APICallError } from "@ai-sdk/provider"
 
 export const API_ERROR_ABORT_PATTERN =
-  /^\s*(?:⚠️?\s*)?(?:API error \(attempt \d+\):|(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAUTHENTICATED)(?=\s*(?:$|:|\(code \d+\)))|\(code (?:401|403|429)\)|(?:(?:individual|model|third-party) )?(?:quota (?:limit )?reached|usage limit reached)(?=\s*(?:$|[.:!]|until\b|resets?\b)))/i
+  /^\s*(?:⚠️?\s*)?(?:API error \(attempt \d+\):|(?:RESOURCE_EXHAUSTED|PERMISSION_DENIED|UNAUTHENTICATED|NON_RETRYABLE_QUOTA_EXCEEDED)(?=\s*(?:$|:|\(code \d+\)))|\(code (?:401|403|429)\)|(?:5-hour )?(?:(?:individual|model|third-party) )?(?:quota (?:limit )?reached|usage limit reached)(?=\s*(?:$|[.:!]|until\b|resets?\b)))/i
 
 export function warningChunk(previous: string, chunk: string) {
-  const recent = previous + chunk
-  const line = previous.slice(previous.lastIndexOf("\n") + 1) + chunk
-  const text = /^\s*(?:⚠️?\s*)?API error \(attempt \d+\):/i.test(chunk) ? chunk : line
-  return {
-    tail: recent.length <= 256 ? recent : "…" + recent.slice(-255),
-    failure: API_ERROR_ABORT_PATTERN.test(text) ? acpFailure(new Error(text)) : undefined,
+  // agy emits newline-delimited warnings in the same stream as model prose.
+  const lines = (previous + chunk).split("\n")
+  const tail = lines.pop() ?? ""
+  for (const line of lines) {
+    if (!/^\s*(?:⚠|API error \(attempt \d+\):)/i.test(line) || !API_ERROR_ABORT_PATTERN.test(line)) continue
+    return { tail: "", failure: acpFailure(new Error(line)) }
   }
+  return { tail: tail.length <= 4096 ? tail : "…", failure: undefined }
 }
 
 function retryHint(data: unknown) {

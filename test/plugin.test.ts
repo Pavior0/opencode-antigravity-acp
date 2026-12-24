@@ -1686,6 +1686,42 @@ describe("History sanitizer & cross-model context handoff", () => {
     await bridge.disposeAll()
   })
 
+  test("stops before prompting when a tool refresh hits a server cooldown", async () => {
+    const calls: string[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+      createProc: () => ({
+        isClosed: false, restricted: true, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => {
+          calls.push("new")
+          if (calls.length === 1) return { sessionId: "warm" }
+          throw Object.assign(new Error("Model quota reached"), {
+            acpCode: -32603, acpData: { status: "RESOURCE_EXHAUSTED", retryDelay: "3600s" },
+          })
+        },
+        closeSession: async () => { calls.push("close") },
+        setModel: async () => {}, setMode: async () => {}, dispose: async () => {},
+        prompt: async () => { calls.push("prompt"); return { stopReason: "end_turn" } },
+      } as any),
+    })
+    try {
+      await bridge.warmSession("warmed")
+      await waitFor(() => bridge.getState("warmed").acpSessionId === "warm")
+      bridge.updateContextSnapshot("warmed", {
+        systemText: "", agent: "build", tools: { execute: { description: "run", input: { type: "object" } } },
+      })
+      const model = bridge.createLanguageModel("gemini-helium")
+      const request = () => model.doStream({
+        headers: { "x-opencode-session-id": "warmed" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+      })
+      await expect(request()).rejects.toMatchObject({ statusCode: 429, responseHeaders: { "retry-after": "3600" } })
+      expect((await readAllParts((await request()).stream)).at(-1)?.finishReason.raw).toBe("circuit_open")
+      expect(calls).toEqual(["new", "close", "new"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("warmSession('') parks a spare that the first real session claims; disposeAll cleans unclaimed spares", async () => {
     const factoryCalls: any[] = []
     const makeFakeProc = () => {
@@ -3533,7 +3569,7 @@ describe("Token/context window usage reporting", () => {
     expect(reset?.retryAfter).toBe(3600)
     expect(acpFailure(new Error("The sample returned PERMISSION_DENIED (code 403)"))).toBeUndefined()
     const { bridge } = makeUsageBridge(onUpdate => async sid => {
-      for (const text of ["Explain ", "RESOURCE_EXHAUSTED", " (code 429) in this example."]) {
+      for (const text of ["Explain ", "RESOURCE_EXHAUSTED", " (code 429) in this example.\n", "PERMISSION_DENIED", ": example\n"]) {
         onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
       }
       return { stopReason: "end_turn" }
@@ -3542,8 +3578,33 @@ describe("Token/context window usage reporting", () => {
       const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
         prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
       })
-      expect(result.content[0]).toMatchObject({ text: "Explain RESOURCE_EXHAUSTED (code 429) in this example." })
+      expect(result.content[0]).toMatchObject({ text: "Explain RESOURCE_EXHAUSTED (code 429) in this example.\nPERMISSION_DENIED: example\n" })
       expect(bridge.isCircuitOpen()).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each([
+    ["5-hour usage limit reached", "\n"],
+    ["5-hour third-party usage limit reached", ""],
+    ["NON_RETRYABLE_QUOTA_EXCEEDED: quota exhausted", "\n"],
+    ["RESOURCE_EXHAUSTED (code 429): retry in 381 seconds", "\n"],
+  ])("recognizes a fragmented agy warning after prose: %s", async (message, end) => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      for (const text of ["partial answer", "\n⚠ ", ...message, end]) {
+        onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+      }
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const result = await bridge.createLanguageModel("gemini-helium").doStream({
+        prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+      })
+      const parts = await readAllParts(result.stream)
+      expect(parts.at(-1)?.finishReason.raw).toBe("quota_cooldown")
+      const seconds = message.includes("381") ? 381 : 60
+      expect(bridge.getState("__default__").cooldownUntil).toBeGreaterThan(Date.now() + (seconds - 1) * 1000)
     } finally {
       await bridge.disposeAll()
     }

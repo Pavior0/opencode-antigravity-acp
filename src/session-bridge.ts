@@ -1625,19 +1625,18 @@ export class SessionBridgeManager {
             s.lastModeApplied = undefined
             s.lastError = null
             if (s.mode !== "default") {
-              await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
+              await proc.setMode(s.acpSessionId, s.mode)
               s.lastModeApplied = s.mode
             }
             await this.runStorageSet(s.sessionID, s.acpSessionId, appendKey)
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
-          } catch {
-            // Refresh failed: drop the stale id so the full start path below
-            // spawns cleanly instead of reusing a broken session.
+          } catch (error) {
             s.acpSessionId = undefined
             s.acpToolsSignature = undefined
             s.lastModelId = undefined
             s.lastModeApplied = undefined
+            throw error
           }
         } else {
           return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
@@ -1856,7 +1855,7 @@ export class SessionBridgeManager {
         }
 
         if (s.mode !== "default") {
-          await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
+          await proc.setMode(s.acpSessionId, s.mode)
           s.lastModeApplied = s.mode
         }
         if (this.disposed) throw new PluginDisposedError()
@@ -2816,6 +2815,11 @@ export class SessionBridgeManager {
       checkCooldown()
       const result = await proc.prompt(sid, compactionPrompt(fork ? options.prompt.slice(userBatchStart(options.prompt)) : options.prompt), { signal: options.abortSignal })
       if (upstreamError) throw upstreamError
+      const trailing = warningChunk(errorTail, "\n").failure
+      if (trailing) {
+        this.recordFailure(trailing, modelID)
+        throw trailing.api
+      }
       if (result.stopReason !== "end_turn" && result.stopReason !== "max_tokens") {
         throw new Error(`Antigravity summary stopped: ${result.stopReason}`)
       }
@@ -3294,6 +3298,9 @@ export class SessionBridgeManager {
             pending
               .then(async (res) => {
                 if (latestPrompt !== pending || s.activeTurn !== turn || turn.abortedOnApiError || bridge.disposed) return
+                const trailing = warningChunk(turn.errorTail ?? "", "\n").failure
+                if (trailing) return bridge.haltTurn(s, turn, trailing)
+                turn.errorTail = undefined
                 turn.promptSettled = true
                 s.lastError = null
                 if (turn.flushTimer) {
