@@ -16,7 +16,7 @@ Thanks for your interest in contributing!
 
    ```bash
    bun run typecheck
-   bun test
+   AGY_BIN=/nonexistent/agy bun test
    bun run build
    ```
 
@@ -37,6 +37,10 @@ Pull requests **must** preserve these core invariants:
 - **Fail-fast on upstream errors:** Do not add automatic retry loops on `429` / quota / permission errors, and never emit retryable stream errors on plugin unload.
 - **Zero overhead for non-ACP models:** Do not eagerly spawn `agy acp`, bind `McpRelayServer`, or attach global SSE event streams when other OpenCode providers are in use.
 - **Keep `dist/gui-experimental.cjs` updated:** OpenCode loads the prebuilt CommonJS GUI bundle directly.
+
+## Checking a new agy release
+
+Follow the [release checklist](AGENTS.md#every-agy-release) and append the evidence to the [ACP compatibility log](docs/acp-spike-findings.md). Include the audited OpenCode and `opencode-agy-auth` revisions even when no code change is needed. Keep live checks opt-in.
 
 ## Submitting Changes
 

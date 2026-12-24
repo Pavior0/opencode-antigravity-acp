@@ -192,10 +192,12 @@ Set these in the environment of the process that loads the plugin.
 
 ## Development
 
+For each new agy release, follow the [release checklist](./AGENTS.md#every-agy-release) and record the results in the [ACP compatibility log](./docs/acp-spike-findings.md).
+
 ```bash
 bun install
 bun run typecheck
-bun test
+AGY_BIN=/nonexistent/agy bun test
 bun run build
 ```
 
