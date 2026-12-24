@@ -104,7 +104,7 @@ interface PendingMcpCall {
   emittedToOpenCode: boolean
   resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
-  hostError?: boolean
+  hostError?: "failed" | "aborted"
   hostContent?: McpCallToolResult["content"]
   abortCleanup?: () => void
   readonly userQuestion?: boolean
@@ -117,6 +117,8 @@ interface PendingMcpCall {
    */
   readonly bypassNativeTools?: boolean
 }
+
+const isToolAbort = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Literal("aborted") }) }))
 
 interface ActiveTurn {
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
@@ -724,7 +726,7 @@ export class SessionBridgeManager {
         if (part.type !== "tool-result") continue
         const call = turn.pendingMcpCalls.get(part.id)
         if (!call) continue
-        if (part.result.type === "error") call.hostError = true
+        if (part.result.type === "error") call.hostError = isToolAbort(part.result.value) ? "aborted" : "failed"
         if (part.result.type === "content" && part.result.value.some(item => item.type === "file" && item.mime.startsWith("image/"))) {
           call.hostContent = part.result.value.map(item =>
             item.type === "file" ? mcpFileContent(item.mime, item.uri) : item,
@@ -1959,8 +1961,9 @@ export class SessionBridgeManager {
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
     if (isOpenCodeRelayCall(s, toolName, params.toolCall?.title, params.toolCall?.rawInput)) {
-      return allowOpt
-        ? { outcome: "selected", optionId: allowOpt.optionId }
+      const once = opts.find(o => o.kind === "allow_once")
+      return once
+        ? { outcome: "selected", optionId: once.optionId }
         : { outcome: "cancelled" }
     }
 
@@ -2199,9 +2202,17 @@ export class SessionBridgeManager {
 
   private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
     if (!turn.controller) return
-    const unsent = [...turn.pendingMcpCalls.values()].filter(
+    const queued = [...turn.pendingMcpCalls.values()].filter(
       (c) => !c.emittedToOpenCode && (!turn.promptSettled || c.userQuestion),
     )
+    const unsent = queued.filter(call => {
+      if (s.contextSnapshot && Object.hasOwn(s.contextSnapshot.tools, call.openCodeToolName)) return true
+      turn.pendingMcpCalls.delete(call.toolCallId)
+      call.abortCleanup?.()
+      call.resolved = true
+      call.resolve({ isError: true, content: [{ type: "text", text: "This tool is no longer available." }] })
+      return false
+    })
     if (unsent.length === 0) return
 
     // agy's own ask_question call stays open until it is answered, so close
@@ -2909,6 +2920,17 @@ export class SessionBridgeManager {
         if (["compaction", "generate", "title"].includes(hdrs["x-opencode-request-kind"] ?? "")) return bridge.summarize(modelID, variant, options)
         const s = bridge.getOrCreateSession(sessionID)
 
+        if ((hdrs["x-opencode-request-kind"] === "primary" || options.toolChoice || options.tools) && s.contextSnapshot) {
+          const choice = options.toolChoice
+          const tools: SessionContextSnapshot["tools"] = Object.create(null)
+          for (const tool of options.tools ?? []) {
+            if (tool.type !== "function" || choice?.type === "none") continue
+            if (choice?.type === "tool" && choice.toolName !== tool.name) continue
+            tools[tool.name] = { description: tool.description ?? "", input: tool.inputSchema }
+          }
+          bridge.updateContextSnapshot(sessionID, { ...s.contextSnapshot, tools })
+        }
+
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
@@ -2916,7 +2938,14 @@ export class SessionBridgeManager {
             options.prompt,
             existingTurn.dispatchedCallIds,
           )
-          if (matchedResults.size > 0) {
+          const aborted = [...matchedResults.keys()].some(id => existingTurn.pendingMcpCalls.get(id)?.hostError === "aborted")
+          if (aborted) {
+            await bridge.handleInterrupt(sessionID, "Tool execution cancelled")
+            if (userBatchStart(options.prompt) === options.prompt.length) {
+              return { stream: bridge.createImmediateTextStream("Tool execution cancelled.", "tool_cancelled") }
+            }
+            options.abortSignal?.throwIfAborted()
+          } else if (matchedResults.size) {
             const updates = options.prompt.slice(userBatchStart(options.prompt)).filter(message => {
               if (message.role !== "user") return false
               const first = message.content[0]
@@ -2942,13 +2971,13 @@ export class SessionBridgeManager {
                 pending.abortCleanup = undefined
                 if (pending.deferred) {
                   const output = (pending.hostContent ?? result.content).map(item => item.type === "text" ? item.text : "[attachment]").join("\n")
-                  delayed.push(JSON.stringify({ tool: pending.openCodeToolName, callId, isError: pending.hostError ?? result.isError, output: output.slice(0, 32_768) }))
+                  delayed.push(JSON.stringify({ tool: pending.openCodeToolName, callId, isError: !!pending.hostError || result.isError, output: output.slice(0, 32_768) }))
                 }
                 if (pending.resolved) continue
                 pending.resolved = true
                 pending.resolve({
                   content: pending.hostContent ?? result.content,
-                  isError: pending.hostError ?? result.isError,
+                  isError: !!pending.hostError || result.isError,
                 })
               }
 
@@ -2975,10 +3004,9 @@ export class SessionBridgeManager {
               }
             })
             return { stream }
+          } else {
+            await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
           }
-
-          // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         } else if (existingTurn) {
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
         }
@@ -3110,16 +3138,6 @@ export class SessionBridgeManager {
           await bridge.softResetForHandoff(sessionID)
         }
 
-        if (hdrs["x-opencode-request-kind"] === "primary" && s.contextSnapshot) {
-          const choice = options.toolChoice
-          const tools: SessionContextSnapshot["tools"] = {}
-          for (const tool of options.tools ?? []) {
-            if (tool.type !== "function" || choice?.type === "none") continue
-            if (choice?.type === "tool" && choice.toolName !== tool.name) continue
-            tools[tool.name] = { description: tool.description ?? "", input: tool.inputSchema }
-          }
-          bridge.updateContextSnapshot(sessionID, { ...s.contextSnapshot, tools })
-        }
         const guidance = readCodeModeGuidance(options)
 
         // A failed resume ends the turn with a status message: a rejected stream would be retried by OpenCode Core.

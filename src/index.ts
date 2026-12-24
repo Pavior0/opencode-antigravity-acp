@@ -139,12 +139,12 @@ export default Plugin.define({
             }
             bridge.captureToolResults(input.sessionID, input.messages)
             sanitizeForAcpModel(input.messages as any[])
-            bridge.updateContextSnapshot(input.sessionID, {
+            const { codeModeEnabled, busy } = bridge.getState(input.sessionID)
+            if (!busy) bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
               tools: input.tools,
             })
-            const { codeModeEnabled, busy } = bridge.getState(input.sessionID)
             const returningToolResult = busy && input.messages.at(-1)?.role === "tool"
             if (codeModeEnabled && !returningToolResult && Object.hasOwn(input.tools, "execute")) {
               const sources = extractCodeModeInstructions(input.system)

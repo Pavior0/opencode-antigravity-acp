@@ -320,6 +320,48 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
+  test.each(["aborted", "failed", "ok"])("rechecks tool choice and propagates %s on continuation", async status => {
+    const pending = Promise.withResolvers<{ stopReason: string }>()
+    let cancels = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
+        setMode: async () => {}, dispose: async () => {}, prompt: () => pending.promise,
+        cancel: async () => { cancels++; pending.resolve({ stopReason: "cancelled" }) },
+      } as any),
+    })
+    const request = codeModeRequest([])
+    try {
+      bridge.updateContextSnapshot("relay-test", executeSnapshot)
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const first = await lm.doStream({ ...request, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const session = (bridge as any).sessions.get("relay-test")
+      const call = () => (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal)
+      const result = call()
+      ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
+      const id = (await readAllParts(first.stream)).find(p => p.type === "tool-call").toolCallId
+      const queued = call()
+      if (status !== "ok") bridge.captureToolResults("relay-test", [{ role: "tool", content: [{
+        type: "tool-result", id, name: "execute", result: { type: "error", value: { error: { type: status } } },
+      }] }])
+      const next = await lm.doStream({ ...request, toolChoice: { type: "none" }, prompt: [{
+        role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "execute", output: { type: "text", value: status } }],
+      }] })
+      expect(!!(await result).isError).toBe(status !== "ok")
+      expect(cancels).toBe(status === "aborted" ? 1 : 0)
+      expect(session.contextSnapshot.mcpDescriptors).toEqual([])
+      expect((await call()).isError).toBe(true)
+      if (session.activeTurn) (bridge as any).tryFlushToolCalls(session, session.activeTurn)
+      expect((await queued).isError).toBe(true)
+      pending.resolve({ stopReason: "end_turn" })
+      expect((await readAllParts(next.stream)).some(p => p.type === "tool-call")).toBe(false)
+    } finally {
+      pending.resolve({ stopReason: "cancelled" })
+      await bridge.disposeAll()
+    }
+  })
+
   test.each(["running", "settled", "rejected"])("handles steering with a tool result (%s)", async state => {
     const first = Promise.withResolvers<any>()
     const second = Promise.withResolvers<any>()
@@ -2555,6 +2597,12 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     const literal = "workspace_read"
     const long = "x".repeat(80)
     try {
+      catalog(["execute"])
+      await bridge.start()
+      const hint = await post("tools/call", { name: "unknown", arguments: {} })
+      expect(hint.result.isError).toBe(true)
+      expect(hint.result.content[0].text).toContain("search(...)")
+      expect(Object.values(await aliases())).toEqual(["execute"])
       catalog([dotted, slashed, literal, long])
       await bridge.setMode(sessionID, "ask")
       await bridge.start()

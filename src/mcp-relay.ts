@@ -145,6 +145,10 @@ export class McpRelayServer {
       return HttpServerResponse.empty({ status: 403 })
     }
     const catalog = yield* this.readCatalog(sessionID, reportedInvalidTools)
+    const canExecute = catalog.some(tool => tool.name === "execute")
+    const requested = request.headers["mcp-method"] === "tools/call" && request.headers["mcp-name"]
+      ? McpServer.decodeNameHeader(request.headers["mcp-name"]) : undefined
+    const unknown = canExecute && requested && !catalog.some(tool => tool.name === requested) ? requested : undefined
     // Effect 4.1 registers tools at layer build. Each POST gets its own catalog snapshot.
     const protocol = McpServer.layerHttpRequestScoped({
       name: "opencode",
@@ -152,8 +156,8 @@ export class McpRelayServer {
       path: sessionPath,
       protocols: [McpProtocol.v2026_07_28],
       allowedOrigins: [origin],
-      instructions: catalog.some((tool) => tool.name === "execute") ? CODE_MODE_ROUTING : undefined,
-      registrations: Layer.effectDiscard(this.registerTools(sessionID, catalog)),
+      instructions: canExecute ? CODE_MODE_ROUTING : undefined,
+      registrations: Layer.effectDiscard(this.registerTools(sessionID, catalog, unknown)),
     })
     const handleMcp = yield* HttpRouter.toHttpEffect(protocol)
     return yield* handleMcp.pipe(Effect.map(HttpServerResponse.setHeader("cache-control", "private, no-store")))
@@ -192,8 +196,18 @@ export class McpRelayServer {
     this: McpRelayServer,
     sessionID: string,
     catalog: readonly McpSchema.Tool[],
+    unknown?: string,
   ) {
     const server = yield* McpServer.McpServer
+    if (unknown) {
+      yield* server.addTool({
+        tool: new McpSchema.Tool({ name: unknown, inputSchema: { type: "object" } }),
+        annotations: Context.empty(),
+        handle: () => Effect.fail(new McpSchema.InvalidParams({
+          message: "Unknown tool. For Code Mode, use execute and search(...) to find available tools. Respect permission denials.",
+        })),
+      })
+    }
     for (const tool of catalog) {
       yield* server.addTool({
         tool,
