@@ -276,7 +276,7 @@ export class DiscoveryCooldown extends Schema.TaggedError<DiscoveryCooldown>()("
 const cooldownWrites = Semaphore.makeUnsafe(1)
 const decodeCooldown = Schema.decodeUnknownOption(Schema.Struct({
   until: Schema.Finite,
-  reason: Schema.optional(Schema.String),
+  reason: Schema.optional(Schema.String.pipe(Schema.catchDecoding(() => Effect.succeed(Option.some("upstream error"))))),
 }))
 
 type CooldownBucket = QuotaBucket | "global"
@@ -922,19 +922,7 @@ export class SessionBridgeManager {
     return false
   }
 
-  /**
-   * Pre-warm `agy acp` in the background so the first real turn doesn't pay
-   * a cold spawn. With a real session ID the session's own `ensureAcpSession`
-   * runs (deduplicated via `s.starting`); with an empty ID (unsaved new tab)
-   * a spare initialized + authenticated proc is parked for the first real
-   * `ses_...` session to claim. Never throws — the foreground turn surfaces
-   * and retries any failure itself.
-   *
-   * Note: a warm may create the ACP session before `contextSnapshot` exists,
-   * so `agy acp` caches an empty `tools/list`. The first real turn detects
-   * the signature mismatch in `ensureAcpSession` and refreshes the session
-   * on the same proc (no extra spawn) with the correct tools.
-   */
+  /** An unsaved tab can only warm an authenticated process. The first real turn binds its session and tools. */
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
     if (this.disposed) return this.getState(sessionID ?? "")
     this.checkIdentity()
@@ -948,11 +936,6 @@ export class SessionBridgeManager {
         return this.getState(sessionID)
       }
       if (!s.proc && !s.starting) {
-        // Pre-warm in the background; a real turn joins via starting or reuses the install.
-        // No retry on stale: if a reset invalidates this warm, it stays torn
-        // down (the foreground turn re-warms on demand) instead of eagerly
-        // reinstalling behind the reset. markFreshHandoff arms the text-handoff
-        // restore in case resume fails and the fresh session owns no history.
         this.tasks.run(Effect.tryPromise({
           try: async () => {
             await this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })

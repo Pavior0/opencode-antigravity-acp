@@ -3819,10 +3819,10 @@ describe("Token/context window usage reporting", () => {
     }
   })
 
-  test("reports cooldown as a declared RPC failure without reloading providers", async () => {
+  test.each([{}, { reason: null }])("reports cooldown as a declared RPC failure without reloading providers (%j)", async fields => {
     let reloads = 0
     let invoke: (() => Effect.Effect<unknown, unknown>) | undefined
-    const ctx = makeMockCtx({ "antigravity-acp:cooldown:global": { until: Date.now() + 60_000 } })
+    const ctx = makeMockCtx({ "antigravity-acp:cooldown:global": { until: Date.now() + 60_000, ...fields } })
     ctx.session.hook = () => Effect.void
     ctx.provider = { transform: () => Effect.void, reload: () => Effect.sync(() => { reloads++ }) }
     ctx.aisdk = { hook: () => Effect.void }
