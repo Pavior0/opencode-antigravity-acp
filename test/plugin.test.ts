@@ -906,6 +906,95 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     }
   })
 
+  test("drains an in-flight discovery failure on unload and blocks another discovery after reload", async () => {
+    const ctx = makeMockCtx()
+    const started = Promise.withResolvers<void>()
+    const discovery = Promise.withResolvers<AcpDiscoveredModel[]>()
+    let calls = 0
+    const open = () => new SessionBridgeManager(ctx, ".", undefined, {
+      discoverModels: () => {
+        calls++
+        started.resolve()
+        return discovery.promise
+      },
+    })
+    const bridge = open()
+    const refresh = bridge.refreshModelsInBackground()
+    await started.promise
+    let unloaded = false
+    const closed = bridge.disposeAll().then(() => { unloaded = true })
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const closedBeforeFailure = unloaded
+    discovery.reject(Object.assign(new Error("Rate limit exceeded"), {
+      acpCode: -32603, acpData: { status: "RESOURCE_EXHAUSTED", retryDelay: "381s" },
+    }))
+    await closed
+    const restored = open()
+    try {
+      expect(await refresh).toBe(false)
+      expect(closedBeforeFailure).toBe(false)
+      await expect(restored.refreshModels({ force: true })).rejects.toThrow("cooldown")
+      expect(calls).toBe(1)
+    } finally {
+      await restored.disposeAll()
+    }
+  })
+
+  test("shares only in-flight discoveries and serializes overlapping catalog updates through unload", async () => {
+    const ctx = makeMockCtx()
+    const id = "gemini-helium"
+    const model = { id, name: "Helium", defaultAcpModelId: id, variants: [] }
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const set = ctx.storage.set
+    const writes: number[] = []
+    ctx.storage.set = (key: string, value: string) => !key.includes("model-catalog") ? set(key, value) : Effect.gen(function* () {
+      const size = JSON.parse(value).models[0].contextLimit
+      if (size === 64_000) {
+        started.resolve()
+        yield* Effect.promise(() => release.promise)
+      }
+      writes.push(size)
+      yield* set(key, value)
+    })
+    let calls = 0
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+      discoverModels: async () => {
+        calls++
+        if (calls === 1) throw new Error("discovery unavailable")
+        if (calls === 2) return []
+        return [{ ...model, contextLimit: 64_000 }]
+      },
+    })
+    const refresh = () => bridge.refreshModels({ force: true })
+    try {
+      const failed = await Promise.allSettled([refresh(), refresh()])
+      expect(failed.map(result => result.status)).toEqual(["rejected", "rejected"])
+      expect(calls).toBe(1)
+      await refresh()
+      expect(calls).toBe(2)
+      const installing = refresh()
+      await started.promise
+      ;(bridge as any).saveCatalog([{ ...model, contextLimit: 128_000 }])
+      let unloaded = false
+      const closed = bridge.disposeAll().then(() => { unloaded = true })
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(unloaded).toBe(false)
+      release.resolve()
+      await Promise.all([installing, closed])
+      expect(calls).toBe(3)
+      expect(writes).toEqual([64_000, 128_000])
+      resetSharedCatalogForTests()
+      const restored = new SessionBridgeManager(ctx, ".")
+      await restored.loadCachedModels()
+      expect(restored.getModels()[0].contextLimit).toBe(128_000)
+      await restored.disposeAll()
+    } finally {
+      release.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
   test("deduplicates live discovery and loads fresh catalog from storage cache", async () => {
     const liveModels: AcpDiscoveredModel[] = [
       {

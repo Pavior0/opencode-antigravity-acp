@@ -10,7 +10,7 @@ import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { AcpMode, AcpSessionState } from "./rpc.js"
 import type { Plugin } from "@opencode/plugin/effect"
 import { createHash } from "node:crypto"
-import { Clock, Deferred, Effect, Exit, FiberHandle, FiberMap, FiberSet, Option, Schema, Scope, Semaphore } from "effect"
+import { Cache, Clock, Context, Deferred, Effect, Exit, Fiber, FiberHandle, FiberMap, FiberSet, Option, Schema, Scope, Semaphore } from "effect"
 import {
   AcpProcess,
   AgyNotFoundError,
@@ -307,9 +307,18 @@ interface CatalogCache {
   models?: readonly AcpDiscoveredModel[]
   revision: number
   updatedAt: number
-  discovering?: Promise<void>
-  saving?: Promise<void>
+  readonly writes: Semaphore.Semaphore
 }
+
+class DiscoverCatalog extends Context.Service<DiscoverCatalog, Effect.Effect<void, unknown>>()("antigravity-acp/DiscoverCatalog") {}
+
+// Only concurrent lookups share work. Persisted updatedAt controls freshness across reloads.
+const discoveries = Effect.runSync(Cache.make({
+  lookup: (_: CatalogCache) => Effect.flatten(DiscoverCatalog),
+  requireServicesAt: "lookup",
+  capacity: Infinity,
+  timeToLive: 0,
+}))
 
 const catalogs = new Map<string, CatalogCache>()
 
@@ -320,7 +329,7 @@ export function resetSharedCatalogForTests(): void {
 function catalogFor(identity: string) {
   const cached = catalogs.get(identity)
   if (cached) return cached
-  const cache: CatalogCache = { updatedAt: 0, revision: 0 }
+  const cache: CatalogCache = { updatedAt: 0, revision: 0, writes: Semaphore.makeUnsafe(1) }
   catalogs.set(identity, cache)
   return cache
 }
@@ -581,7 +590,7 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
 }
 
 const bridgeTasks = Effect.gen(function* () {
-  const pending = yield* FiberSet.make<void, never>()
+  const pending = yield* FiberSet.make<void, unknown>()
   const warming = yield* FiberHandle.make<void, never>()
   const timers = yield* FiberMap.make<BridgeSession | ActiveTurn | PendingMcpCall, void, never>()
   return {
@@ -702,11 +711,10 @@ export class SessionBridgeManager {
       cache.updatedAt = refreshedAt
     }
     const updatedAt = cache.updatedAt
-    const write = async () => {
-      await Effect.runPromise(this.ctx.storage.set(this.catalogKey, JSON.stringify({ updatedAt, models })).pipe(Effect.ignore))
-    }
-    cache.saving = (cache.saving ?? Promise.resolve()).then(write, write)
-    return cache.saving
+    const write = Effect.suspend(() => this.ctx.storage.set(this.catalogKey, JSON.stringify({ updatedAt, models })))
+    return this.tasks.run(cache.writes.withPermit(write).pipe(
+      Effect.catchCause(() => Effect.logWarning("Could not persist Antigravity model catalog")),
+    ))
   }
 
   async refreshModels(options?: { readonly force?: boolean }) {
@@ -714,17 +722,21 @@ export class SessionBridgeManager {
     const cache = this.cache
     if (options?.force || !cache.models || Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS) {
       await this.loadPersistedCooldown()
+      if (this.disposed) throw new PluginDisposedError()
       if (this.isCircuitOpen()) throw new DiscoveryCooldown()
       const revision = cache.revision
-      cache.discovering ??= this.discoverModelsFn(this.defaultCwd).then(async live => {
-        if (live.length && cache.revision === revision) await this.saveCatalog(mergeCatalog(live, cache.models), Date.now())
-      }).finally(() => { cache.discovering = undefined })
-      try {
-        await cache.discovering
-      } catch (error) {
-        this.recordStartupFailure(error)
-        throw error
-      }
+      const lookup = Effect.tryPromise({
+        try: () => this.discoverModelsFn(this.defaultCwd),
+        catch: cause => cause,
+      }).pipe(Effect.flatMap(live => {
+        if (!live.length || cache.revision !== revision) return Effect.void
+        return Fiber.join(this.saveCatalog(mergeCatalog(live, cache.models), Date.now()))
+      }))
+      const discovery = Cache.get(discoveries, cache).pipe(
+        Effect.provideService(DiscoverCatalog, lookup),
+        Effect.tapError(error => Effect.sync(() => this.recordStartupFailure(error))),
+      )
+      await Effect.runPromise(Fiber.join(this.tasks.run(discovery)))
     }
     const changed = this.adoptCatalog()
     return { models: this.catalog, changed }
