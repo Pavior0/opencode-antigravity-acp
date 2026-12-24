@@ -17,7 +17,7 @@ export function warningChunk(previous: string, chunk: string) {
 function retryHint(data: unknown) {
   if (!data || typeof data !== "object") return
   if ("retryAfterMs" in data && typeof data.retryAfterMs === "number") return Math.ceil(data.retryAfterMs / 1000)
-  if ("retryAfter" in data && typeof data.retryAfter === "number") return data.retryAfter
+  if ("retryAfter" in data && typeof data.retryAfter === "number") return Math.ceil(data.retryAfter)
   if ("retryDelay" in data && typeof data.retryDelay === "string" && /^\d+(?:\.\d+)?s$/.test(data.retryDelay)) {
     return Math.ceil(Number.parseFloat(data.retryDelay))
   }
@@ -39,15 +39,15 @@ function textDelay(message: string, now: number) {
     const seconds = Math.ceil((Date.parse(reset[1]) - now) / 1000)
     if (seconds > 0) return seconds
   }
-  const delay = /\b(?:retry[- ]after|retry in|try again in|resets? in|available in)\s*[:=]?\s*(\d[^\n.;]*)/i.exec(message)?.[1]
+  const delay = /\b(?:retry[- ]after|retry in|try again in|resets? in|available in)\s*[:=]?\s*(\d(?:[^\n.;]|\.(?=\d))*)/i.exec(message)?.[1]
   if (!delay) return
   let seconds = 0
-  for (const item of delay.matchAll(/(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])(?:,?\s*(?:and\s*)?)/gi)) {
+  for (const item of delay.matchAll(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi)) {
     const unit = item[2][0].toLowerCase()
     seconds += Number(item[1]) * (unit === "h" ? 3600 : unit === "m" ? 60 : 1)
   }
-  if (!seconds && /^\d+(?:\s+\(ACP code -?\d+\))?$/.test(delay.trim())) seconds = Number.parseInt(delay, 10)
-  return seconds
+  if (!seconds && /^\d+(?:\.\d+)?(?:\s+\(ACP code -?\d+\))?$/.test(delay.trim())) seconds = Number.parseFloat(delay)
+  return Math.ceil(seconds)
 }
 
 export function acpFailure(error: unknown, now = Date.now()) {

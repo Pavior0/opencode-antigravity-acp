@@ -580,7 +580,10 @@ export function buildAcpPromptBlocks(
 
 export function isToolMedia(prompt: LanguageModelV3Prompt, index: number) {
   const message = prompt[index]
-  if (prompt[index - 1]?.role !== "tool" || message?.role !== "user") return false
+  if (message?.role !== "user") return false
+  let previous = index - 1
+  while (prompt[previous]?.role === "system") previous--
+  if (prompt[previous]?.role !== "tool") return false
   const [first, ...files] = message.content
   return first?.type === "text" && first.text === "Attached media from tool result:" &&
     files.length > 0 && files.every(part => part.type === "file")

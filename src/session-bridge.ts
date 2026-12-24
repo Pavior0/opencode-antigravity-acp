@@ -104,7 +104,7 @@ interface PendingMcpCall {
   emittedToOpenCode: boolean
   resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
-  hostError?: "failed" | "aborted"
+  hostError?: boolean
   hostContent?: McpCallToolResult["content"]
   abortCleanup?: () => void
   readonly userQuestion?: boolean
@@ -135,6 +135,7 @@ interface ActiveTurn {
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
+  hostAborted?: boolean
   flushTimer?: ReturnType<typeof setTimeout>
   steer?: (blocks: AcpContentBlock[]) => void
   history?: LanguageModelV3Prompt
@@ -285,6 +286,7 @@ export function quotaBucketForModel(modelID: string): QuotaBucket {
 
 interface CatalogCache {
   models?: readonly AcpDiscoveredModel[]
+  revision: number
   updatedAt: number
   discovering?: Promise<void>
   saving?: Promise<void>
@@ -299,7 +301,7 @@ export function resetSharedCatalogForTests(): void {
 function catalogFor(identity: string) {
   const cached = catalogs.get(identity)
   if (cached) return cached
-  const cache: CatalogCache = { updatedAt: 0 }
+  const cache: CatalogCache = { updatedAt: 0, revision: 0 }
   catalogs.set(identity, cache)
   return cache
 }
@@ -651,10 +653,14 @@ export class SessionBridgeManager {
     return { stale: Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS, changed: this.adoptCatalog() }
   }
 
-  private saveCatalog(models: readonly AcpDiscoveredModel[], updatedAt: number) {
+  private saveCatalog(models: readonly AcpDiscoveredModel[], refreshedAt?: number) {
     const cache = this.cache
     cache.models = models
-    cache.updatedAt = updatedAt
+    if (refreshedAt !== undefined) {
+      cache.revision++
+      cache.updatedAt = refreshedAt
+    }
+    const updatedAt = cache.updatedAt
     const write = async () => {
       await Effect.runPromise(this.ctx.storage.set(this.catalogKey, JSON.stringify({ updatedAt, models })).pipe(Effect.ignore))
     }
@@ -667,10 +673,10 @@ export class SessionBridgeManager {
     const cache = this.cache
     if (options?.force || !cache.models || Date.now() - cache.updatedAt > MODEL_CATALOG_TTL_MS) {
       await this.loadPersistedCooldown()
-      if (this.isCircuitOpen()) return { models: this.catalog, changed: false }
-      const previous = cache.models
+      if (this.isCircuitOpen()) throw new Error("Antigravity model discovery blocked by cooldown. The cached catalog is unchanged.")
+      const revision = cache.revision
       cache.discovering ??= this.discoverModelsFn(this.defaultCwd).then(async live => {
-        if (live.length && cache.models === previous) await this.saveCatalog(mergeCatalog(live, cache.models), Date.now())
+        if (live.length && cache.revision === revision) await this.saveCatalog(mergeCatalog(live, cache.models), Date.now())
       }).finally(() => { cache.discovering = undefined })
       try {
         await cache.discovering
@@ -708,9 +714,12 @@ export class SessionBridgeManager {
       if (message.role !== "tool" && message.role !== "assistant") continue
       for (const part of message.content) {
         if (part.type !== "tool-result") continue
+        if (part.result.type === "error" && turn.dispatchedCallIds.has(part.id) && isToolAbort(part.result.value)) {
+          turn.hostAborted = true
+        }
         const call = turn.pendingMcpCalls.get(part.id)
         if (!call) continue
-        if (part.result.type === "error") call.hostError = isToolAbort(part.result.value) ? "aborted" : "failed"
+        if (part.result.type === "error") call.hostError = true
         if (part.result.type === "content" && part.result.value.some(item => item.type === "file")) {
           call.hostContent = part.result.value.map(item =>
             item.type === "file" ? mcpFileContent(item.mime, item.uri, item.name) : item,
@@ -999,7 +1008,7 @@ export class SessionBridgeManager {
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
-      const victim = this.warmedIdleSessions.map(id => this.sessions.get(id)).find(s => s && this.canRetire(s))
+      const victim = this.warmedIdleSessions.map(id => this.sessions.get(id)).find(s => s && !s.settlingPrompt && this.canRetire(s))
       if (!victim) break
       await this.retire(victim)
     }
@@ -1012,8 +1021,22 @@ export class SessionBridgeManager {
     s.idleTimer = undefined
     s.hostBackground = hasBackground
     if (!this.canRetire(s)) return
-    if (s.isChild) return this.retire(s)
+    const settling = s.settlingPrompt
     const proc = s.proc
+    if (settling) {
+      const timer = setTimeout(() => {
+        if (s.idleTimer !== timer || s.proc !== proc || s.settlingPrompt !== settling || !this.canRetire(s)) return
+        s.settlingPrompt = undefined
+        void this.retire(s)
+      }, SETTLING_PROMPT_TIMEOUT_MS)
+      s.idleTimer = timer
+      timer.unref?.()
+      void settling.then(() => {
+        if (s.idleTimer === timer && s.proc === proc && !s.settlingPrompt) void this.handleIdle(sessionID, false)
+      })
+      return
+    }
+    if (s.isChild) return this.retire(s)
     s.idleTimer = setTimeout(() => {
       if (s.proc === proc) void this.retire(s)
     }, 300_000)
@@ -1026,21 +1049,8 @@ export class SessionBridgeManager {
     if (!s || !turn || created < turn.startedAt) return
     if (!reason && (turn.controller || !turn.dispatchedCallIds.size)) return
     const proc = s.proc
-    const settling = s.settlingPrompt
     await this.handleInterrupt(sessionID, reason ?? "OpenCode execution ended")
-    if (!proc || s.proc !== proc || !this.canRetire(s)) return
-    if (!settling || !s.settlingPrompt) return this.handleIdle(sessionID, false)
-    if (s.settlingPrompt !== settling) return
-    const timer = setTimeout(() => {
-      if (s.proc !== proc || s.settlingPrompt !== settling || !this.canRetire(s)) return
-      s.settlingPrompt = undefined
-      void this.retire(s)
-    }, SETTLING_PROMPT_TIMEOUT_MS)
-    timer.unref?.()
-    void settling.then(() => {
-      clearTimeout(timer)
-      if (s.proc === proc && !s.settlingPrompt && this.canRetire(s)) void this.handleIdle(sessionID, false)
-    })
+    if (s.proc === proc && this.canRetire(s)) return this.handleIdle(sessionID, false)
   }
 
   private canRetire(s: BridgeSession) {
@@ -1050,14 +1060,19 @@ export class SessionBridgeManager {
 
   private async retire(s: BridgeSession) {
     const proc = s.proc
-    if (!proc || !this.canRetire(s)) return
+    if (!proc || s.settlingPrompt || !this.canRetire(s)) return
     this.untrackWarmedIdle(s.sessionID)
     clearTimeout(s.idleTimer)
     s.idleTimer = undefined
     this.intentionallyDisposed.add(proc)
     this.activeProcs.delete(proc)
     s.proc = undefined
-    if (!proc.isClosed) await proc.dispose().catch(() => {})
+    if (!proc.isClosed) {
+      const retiring = proc.dispose().catch(() => {})
+      s.resetLock = retiring
+      await retiring
+      if (s.resetLock === retiring) s.resetLock = undefined
+    }
     this.notifyChanged(s.sessionID)
   }
 
@@ -1291,7 +1306,7 @@ export class SessionBridgeManager {
     s.activeTurn = undefined
     this.rejectPendingCalls(turn, reason)
 
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+    if (!turn.promptSettled && s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
         await s.proc.cancel(s.acpSessionId)
       } catch {}
@@ -1313,7 +1328,7 @@ export class SessionBridgeManager {
     const proc = s.proc
     if (proc && !proc.isClosed && s.acpSessionId) proc.notifyCancel(s.acpSessionId)
     if (failure.statusCode === 401 || failure.statusCode === 403) {
-      void this.runStorageRemove(s.sessionID)
+      if (failure.statusCode === 403) void this.runStorageRemove(s.sessionID)
       s.proc = undefined
       s.acpSessionId = undefined
       s.lastModelId = undefined
@@ -2489,7 +2504,7 @@ export class SessionBridgeManager {
           this.catalog = this.catalog.map(m => m === model ? { ...m, contextLimit: size } : m)
           if (this.cache.models) {
             const models = this.cache.models.map(m => m.id === model.id ? { ...m, contextLimit: size } : m)
-            void this.saveCatalog(models, this.cache.updatedAt)
+            void this.saveCatalog(models)
           }
           this.onCatalogChanged?.()
         }
@@ -2922,8 +2937,7 @@ export class SessionBridgeManager {
             options.prompt,
             existingTurn.dispatchedCallIds,
           )
-          const aborted = [...matchedResults.keys()].some(id => existingTurn.pendingMcpCalls.get(id)?.hostError === "aborted")
-          if (aborted) {
+          if (existingTurn.hostAborted) {
             await bridge.handleInterrupt(sessionID, "Tool execution cancelled")
             if (userBatchStart(options.prompt) === options.prompt.length) {
               return { stream: bridge.createImmediateTextStream("Tool execution cancelled.", "tool_cancelled") }
