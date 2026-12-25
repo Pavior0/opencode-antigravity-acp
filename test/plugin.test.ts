@@ -1092,6 +1092,159 @@ describe("Model catalog & family visibility", () => {
     expect(() => resolveAcpModelTarget(FALLBACK_MODELS, "gemini-4-hydrogen", "invalid")).toThrow("Unsupported reasoning effort")
   })
 
+  test("treats variant 'default' as unspecified for known and unknown models", () => {
+    const helium = resolveAcpModelTarget(FALLBACK_MODELS, "gemini-helium", "default")
+    expect(helium).toEqual(resolveAcpModelTarget(FALLBACK_MODELS, "gemini-helium"))
+    const unknown = resolveAcpModelTarget(FALLBACK_MODELS, "custom-model", "default")
+    expect(unknown).toEqual({ baseModelId: "custom-model", acpModelId: "custom-model", thoughtLevel: undefined })
+  })
+
+  test("serializes concurrent foreground startups instead of throwing 'already starting'", async () => {
+    const gate = Promise.withResolvers<void>()
+    let setups = 0
+    let promptCalls = 0
+    const ctx = makeMockCtx()
+    ctx.session.get = () => Effect.succeed({ id: "serial-ses", location: { directory: "." } })
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+      createProc: () => ({
+        isClosed: false, restricted: true, supportsFork: true,
+        initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => {
+          setups++
+          if (setups === 1) await gate.promise
+          return { sessionId: `acp-serial-${setups}` }
+        },
+        resumeSession: async (p) => ({ sessionId: p.sessionId }),
+        closeSession: async () => {},
+        setMode: async () => {}, setModel: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: async () => {
+          promptCalls++
+          return { stopReason: "end_turn" }
+        },
+      }),
+    })
+    try {
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const req = (text: string) => lm.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text }] }],
+        headers: { "x-opencode-session-id": "serial-ses", "x-opencode-variant": "default" },
+      })
+      const p1 = req("first")
+      const p2 = req("second")
+      await new Promise((r) => setTimeout(r, 20))
+      gate.resolve()
+      const [r1, r2] = await Promise.all([p1, p2])
+      expect(r1.finishReason.unified).toBe("stop")
+      expect(r2.finishReason.unified).toBe("stop")
+      expect(promptCalls).toBe(2)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("keeps foreground Semaphore permit locked for C when waiting caller B aborts while A holds it", async () => {
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, ".")
+    try {
+      const s = (bridge as any).getOrCreateSession("lock-abort-ses")
+      let releaseA!: () => void
+      const holdA = Effect.runPromise(
+        s.foregroundLock.withPermit(
+          Effect.uninterruptible(
+            Effect.acquireUseRelease(
+              Effect.sync(() => { s.foregroundReserved = true }),
+              () => Effect.promise(() => new Promise<void>((resolve) => { releaseA = resolve })),
+              () => Effect.sync(() => { s.foregroundReserved = false }),
+            ),
+          ),
+        ),
+      )
+      await new Promise((r) => setTimeout(r, 10))
+      expect(s.foregroundReserved).toBe(true)
+
+      const acB = new AbortController()
+      let bRan = false
+      const waitB = Effect.runPromise(
+        s.foregroundLock.withPermit(Effect.sync(() => { bRan = true })),
+        { signal: acB.signal },
+      ).catch(() => "aborted")
+      acB.abort()
+      expect(await waitB).toBe("aborted")
+      expect(bRan).toBe(false)
+
+      let cRan = false
+      const waitC = Effect.runPromise(
+        s.foregroundLock.withPermit(Effect.sync(() => { cRan = true })),
+      )
+      await new Promise((r) => setTimeout(r, 15))
+      expect(cRan).toBe(false)
+      expect(s.foregroundReserved).toBe(true)
+
+      releaseA()
+      await Promise.all([holdA, waitC])
+      expect(cRan).toBe(true)
+      expect(s.foregroundReserved).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("keeps live session when only a tool description changes", async () => {
+    let newSessions = 0
+    const ctx = makeMockCtx()
+    ctx.session.get = () => Effect.succeed({ id: "desc-ses", location: { directory: "." } })
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+      createProc: (opts) => {
+        let sid = ""
+        return {
+          isClosed: false, restricted: true, supportsFork: true,
+          initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async () => {
+            sid = `acp-desc-${++newSessions}`
+            return { sessionId: sid }
+          },
+          resumeSession: async (p) => ({ sessionId: p.sessionId }),
+          closeSession: async () => {},
+          setMode: async () => {}, setModel: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+          prompt: async () => {
+            opts.onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
+            return { stopReason: "end_turn" }
+          },
+        }
+      },
+    })
+    try {
+      const headers = { "x-opencode-session-id": "desc-ses", "x-opencode-variant": "low" }
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const u1 = { role: "user" as const, content: [{ type: "text" as const, text: "one" }] }
+      const a1 = { role: "assistant" as const, content: [{ type: "text" as const, text: "ok", providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] }
+      const u2 = { role: "user" as const, content: [{ type: "text" as const, text: "two" }] }
+      const a2 = { role: "assistant" as const, content: [{ type: "text" as const, text: "ok", providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] }
+      const u3 = { role: "user" as const, content: [{ type: "text" as const, text: "three" }] }
+      bridge.updateContextSnapshot("desc-ses", {
+        systemText: "", agent: "build",
+        tools: { execute: { description: "Run JS v1", input: { type: "object" } } },
+      })
+      await lm.doGenerate({ prompt: [u1], headers })
+      expect(newSessions).toBe(1)
+      bridge.updateContextSnapshot("desc-ses", {
+        systemText: "", agent: "build",
+        tools: { execute: { description: "Run JS v2 (updated skill text)", input: { type: "object" } } },
+      })
+      await lm.doGenerate({ prompt: [u1, a1, u2], headers })
+      expect(newSessions).toBe(1)
+      // Schema change must still open a new session so agy re-fetches MCP tools/list.
+      bridge.updateContextSnapshot("desc-ses", {
+        systemText: "", agent: "build",
+        tools: { execute: { description: "Run JS v2", input: { type: "object", properties: { code: { type: "string" } } } } },
+      })
+      await lm.doGenerate({ prompt: [u1, a1, u2, a2, u3], headers })
+      expect(newSessions).toBe(2)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
     expect(FALLBACK_MODELS).toHaveLength(9)
     const families = new Set<string>()
@@ -1175,6 +1328,133 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(historyDigest(".", true, interleaved)).toBe(historyDigest(".", true, prompt))
     expect(buildThinAcpPromptBlocks([media])[0].text).toBe(label)
     expect(buildThinAcpPromptBlocks([tool, { ...media, content: [...media.content, ...user("keep").content] }]).at(-1)?.text).toBe("keep")
+  })
+
+  test("bounds compactionPrompt under MAX_PROMPT_BYTES while pinning checkpoint summary and newest context", () => {
+    const summary = { role: "user" as const, content: [{ type: "text" as const, text: "<conversation-checkpoint>\nKeep this summary.\n</conversation-checkpoint>" }] }
+    const hugeTool = (id: string) => ({
+      role: "tool" as const,
+      content: [{ type: "tool-result" as const, toolCallId: id, toolName: "execute", output: { type: "text" as const, value: "x".repeat(5500) } }],
+    })
+    const prompt = [summary, ...Array.from({ length: 60 }, (_, i) => hugeTool(`t${i}`))]
+    const blocks = compactionPrompt(prompt, { maxBytes: 8_000 })
+    const total = blocks.reduce((sum, b) => sum + (b.type === "text" ? Buffer.byteLength(b.text, "utf8") : 0), 0)
+    expect(total).toBeLessThanOrEqual(8_000)
+    expect(blocks[0]?.text).toContain("Keep this summary.")
+    expect(blocks.some((b) => b.type === "text" && b.text.includes("omitted"))).toBe(true)
+  })
+
+  test("compactionPrompt respects tiny multibyte UTF-8 budgets without replacement chars or overrunning maxBytes", () => {
+    const prompt = [{ role: "user" as const, content: [{ type: "text" as const, text: "你好世界测试字符串" }] }]
+    const blocks = compactionPrompt(prompt, { maxBytes: 10 })
+    const text = blocks.map(b => b.type === "text" ? b.text : "").join("")
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(10)
+    expect(text).not.toContain("\uFFFD")
+  })
+
+  test("compactionPrompt preserves assistant prose when Stage 1 shrinks tool outputs", () => {
+    const prompt = [
+      {
+        role: "assistant" as const,
+        content: [
+          { type: "text" as const, text: "Important analysis prose that must survive compaction." },
+          { type: "tool-result" as const, toolCallId: "n1", toolName: "acp_manage_task", output: { type: "text" as const, value: "y".repeat(2000) } } as any,
+        ],
+      },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        role: "tool" as const,
+        content: [{ type: "tool-result" as const, toolCallId: `t${i}`, toolName: "execute", output: { type: "text" as const, value: "z".repeat(4000) } }],
+      })),
+    ]
+    const blocks = compactionPrompt(prompt, { maxBytes: 4_000 })
+    expect(blocks.some(b => b.type === "text" && b.text.includes("Important analysis prose"))).toBe(true)
+    const total = blocks.reduce((sum, b) => sum + (b.type === "text" ? Buffer.byteLength(b.text, "utf8") : 0), 0)
+    expect(total).toBeLessThanOrEqual(4_000)
+  })
+
+  test("historyDigest handles split prose around ACP native tools, mapped tools without tool-result providerExecuted, same-provider switches, and keeps client acp_* tools", () => {
+    const expected = historyDigest(".", true, [], undefined, "Before After")
+    const splitWithAcpManage = historyDigest(".", true, [{
+      role: "assistant",
+      content: [
+        { type: "text", text: "Before " },
+        { type: "tool-call", toolCallId: "n1", toolName: "acp_manage_task", input: { action: "status" }, providerExecuted: true } as any,
+        { type: "tool-result", toolCallId: "n1", toolName: "acp_manage_task", output: { type: "text", value: "running" } } as any,
+        { type: "text", text: "After" },
+      ],
+    }])
+    expect(splitWithAcpManage).toBe(expected)
+
+    // Mapped native tool (e.g. Pure ACP "read"): tool-call may lose providerOptions on same-provider model switch;
+    // OpenCode omits providerExecuted on tool-result (aisdk.ts:588-599).
+    const mappedSwitched = historyDigest(".", false, [{
+      role: "assistant",
+      content: [
+        { type: "text", text: "Before " },
+        { type: "tool-call", toolCallId: "n2", toolName: "read", input: { path: "a.ts" }, providerExecuted: true } as any,
+        { type: "tool-result", toolCallId: "n2", toolName: "read", output: { type: "text", value: "ok" }, providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } } as any,
+        { type: "text", text: "After" },
+      ],
+    }])
+    expect(mappedSwitched).toBe(historyDigest(".", false, [], undefined, "Before After"))
+
+    // Client-executed tool named acp_* MUST still affect the digest.
+    const clientAcpA = historyDigest(".", true, [{
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: "c1", toolName: "acp_custom", input: { a: 1 }, providerExecuted: false } as any],
+    }])
+    const clientAcpB = historyDigest(".", true, [{
+      role: "assistant",
+      content: [{ type: "tool-call", toolCallId: "c1", toolName: "acp_custom", input: { a: 2 }, providerExecuted: false } as any],
+    }])
+    expect(clientAcpA).not.toBe(clientAcpB)
+  })
+
+  test("applyCheckpoint accounts for preamble, guidanceDelta and catalog updates inside MAX_PROMPT_BYTES", async () => {
+    let sentBlocks: any[] = []
+    const ctx = makeMockCtx()
+    ctx.session.get = () => Effect.succeed({ id: "budget-ses", location: { directory: "." } })
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+      readPreamble: () => "PREAMBLE_".repeat(500),
+      createProc: () => ({
+        isClosed: false, restricted: true, supportsFork: true, systemPromptAppendMode: "append",
+        initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-budget" }),
+        setMode: async () => {}, setModel: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: async (_sid, blocks) => {
+          sentBlocks = blocks
+          return { stopReason: "end_turn" }
+        },
+      }),
+    })
+    try {
+      const prompt = [
+        { role: "user" as const, content: [{ type: "text" as const, text: "<conversation-checkpoint>\nSummary\n</conversation-checkpoint>" }] },
+        ...Array.from({ length: 45 }, (_, i) => ({
+          role: "tool" as const,
+          content: [{ type: "tool-result" as const, toolCallId: `c${i}`, toolName: "execute", output: { type: "text" as const, value: "B".repeat(5500) } }],
+        })),
+        { role: "user" as const, content: [{ type: "text" as const, text: "TAIL_MARKER_123" }] },
+      ]
+      await bridge.createLanguageModel("gemini-helium").doGenerate({
+        prompt,
+        headers: { "x-opencode-session-id": "budget-ses", "x-opencode-request-kind": "primary" },
+        tools: [{ type: "function", name: "execute", description: "run", inputSchema: { type: "object" } }],
+        providerOptions: {
+          [ACP_PROVIDER_ID]: {
+            antigravityCheckpoint: "msg_cp_1",
+            antigravityCodeModeGuidance: { routing: "R".repeat(4000) },
+            antigravityCodeModeUpdates: [{ id: "u1", text: "U".repeat(8000) }],
+          },
+        },
+      })
+      const totalBytes = sentBlocks.reduce((sum, b) => sum + (b.type === "text" ? Buffer.byteLength(b.text, "utf8") : 0), 0)
+      expect(totalBytes).toBeLessThanOrEqual(160_000)
+      expect(sentBlocks.at(-1)?.text).toContain("TAIL_MARKER_123")
+      expect(sentBlocks[0]?.text).toContain("PREAMBLE_")
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("extractSafeAcpContext strips opencode internal signatures and keeps safe context", () => {

@@ -45,6 +45,7 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   userBatchStart,
+  MAX_PROMPT_BYTES,
   compactionPrompt,
   extractToolResultsFromPrompt,
   mcpFileContent,
@@ -89,6 +90,7 @@ export interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
   readonly toolSignature: string
+  readonly mcpSchemaSignature: string
   readonly tools: Record<string, { readonly description: string; readonly input: any }>
   readonly mcpSafeToOriginal: Map<string, string>
   readonly mcpDescriptors: McpToolDescriptor[]
@@ -198,6 +200,7 @@ interface BridgeSession {
   /** Never rejects. A cancelled prompt can still be settling on the worker. */
   settlingPrompt?: Promise<void>
   foregroundReserved: boolean
+  readonly foregroundLock: Semaphore.Semaphore
   deliveredCatalogUpdate?: { sessionId: string; id: string }
   /** agy caches the MCP tools served at session/new. */
   acpToolsSignature?: string
@@ -569,7 +572,7 @@ function hasRunningBackgroundCommand(s: BridgeSession): boolean {
 function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
-  return `code:${OPENCODE_MCP_SERVER_NAME}:${snap?.toolSignature ?? "__missing__"}${appendKey ? "\0append" : ""}`
+  return `code:${OPENCODE_MCP_SERVER_NAME}:${snap?.mcpSchemaSignature ?? "__missing__"}${appendKey ? "\0append" : ""}`
 }
 
 async function selectModel(proc: AcpProcess, sessionId: string, target: ReturnType<typeof resolveAcpModelTarget>) {
@@ -886,6 +889,7 @@ export class SessionBridgeManager {
         generatedMcpNames: new Map(),
         lastError: null,
         lifecycle: Semaphore.makeUnsafe(1),
+        foregroundLock: Semaphore.makeUnsafe(1),
         startGeneration: 0,
         foregroundReserved: false,
       }
@@ -905,17 +909,24 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
     // description or input schema changed must rebuild the descriptors.
-    const toolSignature = Object.entries(input.tools)
-      .map(([name, info]) => {
-        let schema: string
-        try {
-          const stringified = JSON.stringify(info.input ?? null)
-          schema = typeof stringified === "string" ? stringified : String(typeof info.input)
-        } catch {
-          schema = String(typeof info.input)
-        }
-        return `${name}\0${info.description ?? ""}\0${schema}`
-      })
+    const toolEntries = Object.entries(input.tools).map(([name, info]) => {
+      let schema: string
+      try {
+        const stringified = JSON.stringify(info.input ?? null)
+        schema = typeof stringified === "string" ? stringified : String(typeof info.input)
+      } catch {
+        schema = String(typeof info.input)
+      }
+      return { name, desc: info.description ?? "", schema }
+    })
+    const toolSignature = toolEntries
+      .map(({ name, desc, schema }) => `${name}\0${desc}\0${schema}`)
+      .sort()
+      .join("\0")
+    // Description-only churn (skills/catalog prose edits) rebuilds mcpDescriptors for future
+    // sessions without tearing down a live session's warm 200K cache.
+    const mcpSchemaSignature = toolEntries
+      .map(({ name, schema }) => `${name}\0${schema}`)
       .sort()
       .join("\0")
     const prev = s.contextSnapshot
@@ -934,6 +945,7 @@ export class SessionBridgeManager {
       systemText: input.systemText,
       agent: input.agent,
       toolSignature,
+      mcpSchemaSignature,
       tools: input.tools,
       mcpDescriptors,
       mcpSafeToOriginal,
@@ -2867,9 +2879,23 @@ export class SessionBridgeManager {
         if (blocked) return blocked
 
         bridge.untrackWarmedIdle(sessionID)
-        if (s.foregroundReserved || s.activeTurn) throw new Error("An Antigravity request is already starting in this session.")
-        s.foregroundReserved = true
-        try {
+        options.abortSignal?.throwIfAborted()
+        const runForeground = async () => {
+          try {
+          options.abortSignal?.throwIfAborted()
+          if (bridge.disposed) {
+            return {
+              stream: bridge.createImmediateTextStream(
+                "Antigravity ACP plugin was disabled or reloaded. Send a new message to continue.",
+                "plugin_disposed",
+              ),
+            }
+          }
+          const blockedAfterLock = bridge.cooldownResponse(modelID)
+          if (blockedAfterLock) return blockedAfterLock
+          if (s.activeTurn) {
+            await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
+          }
           if (s.settlingPrompt) {
             await bridge.settlePreviousPrompt(s, s.settlingPrompt)
             // The previous prompt may have reported a quota error while settling.
@@ -2983,28 +3009,47 @@ export class SessionBridgeManager {
           }
           options.abortSignal?.throwIfAborted()
           if (isStaleInstall()) throw new StaleAcpStartError()
-          const promptBlocks = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
-            ? options.prompt.at(-1)?.role === "user"
-              ? [...compactionPrompt(options.prompt.slice(0, userBatchStart(options.prompt))), ...buildThinAcpPromptBlocks(options.prompt)]
-              : compactionPrompt(options.prompt)
-            : useTextHandoff
-              ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-              : buildThinAcpPromptBlocks(options.prompt)
-
           const updates = guidance && s.codeModeEnabled ? readCatalogUpdates(options) : []
           const currentKey = guidance && s.codeModeEnabled ? appendKeyFor(proc, guidance) : undefined
           const guidanceChanged = currentKey !== undefined && currentKey !== s.installedAppendKey
           const delivered = s.deliveredCatalogUpdate
           const lastIndex = delivered?.sessionId === acpSessionId ? updates.findIndex((update) => update.id === delivered.id) : -1
           const newUpdates = updates.slice(lastIndex + 1)
-          if (newUpdates.length) {
-            promptBlocks.unshift({ type: "text", text: newUpdates.map((update) => update.text).join("\n\n") })
-          }
+          const updatesText = newUpdates.length ? newUpdates.map((update) => update.text).join("\n\n") : undefined
+          const guidanceText = guidanceChanged && guidance
+            ? (() => {
+                const changed = guidanceDelta(s.installedAppendKey, currentKey, guidance, proc)
+                return changed.length ? changed.join("\n\n") : undefined
+              })()
+            : undefined
+          const pendingPreamble = s.pendingPreambleSessionId === acpSessionId
+            ? bridge.readPreamble(s.sessionID, s.cwd)
+            : undefined
+          const prefixBytes =
+            (updatesText ? Buffer.byteLength(updatesText, "utf8") : 0) +
+            (guidanceText ? Buffer.byteLength(guidanceText, "utf8") : 0) +
+            (pendingPreamble ? Buffer.byteLength(pendingPreamble, "utf8") : 0)
 
-          if (guidanceChanged && guidance) {
-            const changed = guidanceDelta(s.installedAppendKey, currentKey, guidance, proc)
-            if (changed.length) promptBlocks.unshift({ type: "text", text: changed.join("\n\n") })
-          }
+          const nonSystemPrompt = options.prompt.filter(m => m.role !== "system")
+          const batchStart = userBatchStart(nonSystemPrompt)
+          const promptBlocks = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
+            ? batchStart < nonSystemPrompt.length
+              ? (() => {
+                  const trailing = buildThinAcpPromptBlocks(nonSystemPrompt)
+                  const trailingBytes = trailing.reduce((sum, b) => sum + (b.type === "text" ? Buffer.byteLength(b.text, "utf8") : 0), 0)
+                  const historyBudget = Math.max(0, MAX_PROMPT_BYTES - prefixBytes - trailingBytes)
+                  const history = batchStart > 0 && historyBudget > 0
+                    ? compactionPrompt(nonSystemPrompt.slice(0, batchStart), { maxBytes: historyBudget })
+                    : []
+                  return [...history, ...trailing]
+                })()
+              : compactionPrompt(nonSystemPrompt, { maxBytes: Math.max(0, MAX_PROMPT_BYTES - prefixBytes) })
+            : useTextHandoff
+              ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
+              : buildThinAcpPromptBlocks(options.prompt)
+
+          if (updatesText) promptBlocks.unshift({ type: "text", text: updatesText })
+          if (guidanceText) promptBlocks.unshift({ type: "text", text: guidanceText })
 
           if (proc.supportsFork || proc.restricted) {
             await Effect.runPromise(bridge.ctx.storage.remove(HISTORY_PREFIX + sessionID))
@@ -3035,8 +3080,7 @@ export class SessionBridgeManager {
             if (s.pendingPreambleSessionId === acpSessionId) {
               consumedPreambleSessionId = acpSessionId
               s.pendingPreambleSessionId = undefined
-              const preamble = bridge.readPreamble(s.sessionID, s.cwd)
-              if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
+              if (pendingPreamble !== undefined) promptBlocks.unshift({ type: "text", text: pendingPreamble })
             }
             let latestPrompt: Promise<AcpPromptResult> | undefined
             const dispatch = (blocks: AcpContentBlock[]) => {
@@ -3134,9 +3178,30 @@ export class SessionBridgeManager {
           if (!failure) throw error
           bridge.recordFailure(failure, modelID)
           throw failure.api
-        } finally {
-          s.foregroundReserved = false
         }
+        }
+        const outcome = await Effect.runPromise(
+          s.foregroundLock.withPermit(
+            Effect.uninterruptible(
+              Effect.acquireUseRelease(
+                Effect.sync(() => { s.foregroundReserved = true }),
+                () => Effect.promise(() =>
+                  runForeground().then(
+                    (value) => ({ ok: true as const, value }),
+                    (error: unknown) => ({ ok: false as const, error }),
+                  ),
+                ),
+                () => Effect.sync(() => { s.foregroundReserved = false }),
+              ),
+            ),
+          ),
+          { signal: options.abortSignal },
+        ).catch((error) => {
+          options.abortSignal?.throwIfAborted()
+          throw error
+        })
+        if (!outcome.ok) throw outcome.error
+        return outcome.value
       },
     }
   }

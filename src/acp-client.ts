@@ -372,14 +372,15 @@ export function resolveAcpModelTarget(
 ): { acpModelId: string; baseModelId: string; thoughtLevel?: string } {
   const found = models.find((m) => m.id === baseModelId)
   if (!found) {
+    const explicitVariant = variant && variant !== "default" ? variant : undefined
     return {
       baseModelId,
-      acpModelId: variant ? `${baseModelId}-${variant}` : baseModelId,
-      thoughtLevel: variant || undefined,
+      acpModelId: explicitVariant ? `${baseModelId}-${explicitVariant}` : baseModelId,
+      thoughtLevel: explicitVariant,
     }
   }
   if (found.deprecated) throw new Error(`Model ${baseModelId} is no longer advertised by agy. Refresh with /agy-reload or choose another model.`)
-  if (variant) {
+  if (variant && variant !== "default") {
     const matched = found.variants.find((v) => v.id === variant)
     if (matched) {
       return {
@@ -389,6 +390,16 @@ export function resolveAcpModelTarget(
       }
     }
     throw new Error(`Unsupported reasoning effort "${variant}" for ${baseModelId}. Refresh models with /agy-reload.`)
+  }
+  if (variant === "default") {
+    const matched = found.variants.find((v) => v.id === "default")
+    if (matched) {
+      return {
+        baseModelId: found.id,
+        acpModelId: matched.acpModelId,
+        thoughtLevel: matched.thoughtLevel,
+      }
+    }
   }
   return {
     baseModelId: found.id,

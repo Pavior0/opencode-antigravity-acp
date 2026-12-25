@@ -1,7 +1,7 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
 import { createHash } from "node:crypto"
 import { resolveAcpAuthMethod } from "./acp-client.js"
-import { isToolMedia } from "./history-sanitizer.js"
+import { ACP_PROVIDER_ID, isToolMedia } from "./history-sanitizer.js"
 
 export function acpIdentity(env: NodeJS.ProcessEnv = process.env) {
   const method = resolveAcpAuthMethod(env)
@@ -16,6 +16,15 @@ function sortedKeys(_key: string, value: unknown) {
   return Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
 }
 
+function hasAcpPartMarker(holder: any): boolean {
+  return Boolean(holder?.providerMetadata?.[ACP_PROVIDER_ID] || holder?.providerOptions?.[ACP_PROVIDER_ID])
+}
+
+function hasAcpMessageMarker(message: LanguageModelV3Prompt[number]): boolean {
+  if (hasAcpPartMarker(message)) return true
+  return Array.isArray(message.content) && message.content.some(hasAcpPartMarker)
+}
+
 export function historyDigest(cwd: string, codeMode: boolean, prompt: LanguageModelV3Prompt, agent?: string, reply?: string) {
   const hash = createHash("sha256")
   hash.update(JSON.stringify([cwd, codeMode ? "opencode-acp:isolated" : "pure", agent, acpIdentity()]))
@@ -23,6 +32,8 @@ export function historyDigest(cwd: string, codeMode: boolean, prompt: LanguageMo
     [...prompt, { role: "assistant", content: [{ type: "text", text: reply }] }]
   for (const [index, message] of messages.entries()) {
     if (message.role === "system") continue
+    const acpMessage = message.role === "assistant" && hasAcpMessageMarker(message)
+    const hostedCallIds = new Set<string>()
     const parts: unknown[] = []
     let text = ""
     function flush() {
@@ -34,6 +45,18 @@ export function historyDigest(cwd: string, codeMode: boolean, prompt: LanguageMo
       if (part.type === "text") {
         text += part.text
         continue
+      }
+      if (message.role === "assistant" && part.type === "tool-call") {
+        if (part.providerExecuted === true && (acpMessage || hasAcpPartMarker(part) || part.toolName.startsWith("acp_"))) {
+          hostedCallIds.add(part.toolCallId)
+          continue
+        }
+      }
+      if (message.role === "assistant" && part.type === "tool-result") {
+        // OpenCode omits providerExecuted on lowered tool-result parts (aisdk.ts:588-599).
+        if (hostedCallIds.has(part.toolCallId) || hasAcpPartMarker(part) || (acpMessage && part.toolName.startsWith("acp_"))) {
+          continue
+        }
       }
       flush()
       if (part.type === "file") {

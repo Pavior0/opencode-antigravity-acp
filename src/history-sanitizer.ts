@@ -12,6 +12,8 @@ import type { McpResultContent, McpCallToolResult } from "./mcp-relay.js"
 
 export const ACP_PROVIDER_ID = "antigravity-acp"
 export const OPENCODE_MCP_SERVER_NAME = "opencode"
+// agy tail-truncates UserInput past ~64k estimated tokens (~192 KB), dropping trailing prompts.
+export const MAX_PROMPT_BYTES = 160_000
 
 export const CODE_MODE_GUIDANCE_OPTION = "antigravityCodeModeGuidance"
 export const CODE_MODE_UPDATES_OPTION = "antigravityCodeModeUpdates"
@@ -412,12 +414,149 @@ function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number], toolMedia =
   return `[${toolMedia ? "TOOL" : msg.role.toUpperCase()}]: ${chunks.join("\n")}`
 }
 
-export function compactionPrompt(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
-  return prompt.flatMap((message, index) => {
+const COMPACTION_TOOL_TIERS = [4096, 1024] as const
+const COMPACTION_TOOL_CALL_CAP = 512
+
+function utf8Bytes(text: string): number {
+  return Buffer.byteLength(text, "utf8")
+}
+
+function sliceHeadUtf8(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return ""
+  const buf = Buffer.from(text, "utf8")
+  if (buf.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--
+  return buf.subarray(0, end).toString("utf8")
+}
+
+function truncateUtf8HeadTail(text: string, maxBytes: number): string {
+  if (utf8Bytes(text) <= maxBytes) return text
+  const marker = "\n... [truncated] ...\n"
+  const markerBytes = utf8Bytes(marker)
+  if (maxBytes <= markerBytes) return sliceHeadUtf8(text, maxBytes)
+  const avail = maxBytes - markerBytes
+  const headBudget = Math.floor(avail * 0.6)
+  const tailBudget = avail - headBudget
+  const buf = Buffer.from(text, "utf8")
+  let headEnd = headBudget
+  while (headEnd > 0 && (buf[headEnd] & 0xc0) === 0x80) headEnd--
+  let tailStart = buf.length - tailBudget
+  while (tailStart < buf.length && (buf[tailStart] & 0xc0) === 0x80) tailStart++
+  return `${buf.subarray(0, headEnd).toString("utf8")}${marker}${buf.subarray(tailStart).toString("utf8")}`
+}
+
+export function compactionPrompt(
+  prompt: LanguageModelV3Prompt,
+  options?: { readonly maxBytes?: number },
+): AcpContentBlock[] {
+  const maxBytes = options?.maxBytes ?? MAX_PROMPT_BYTES
+  if (maxBytes <= 0) return []
+  const entries = prompt.flatMap((message, index) => {
     if (message.role === "system") return []
-    const text = stripInternalOpencodeNamespace(formatMessageForCatchUp(message, isToolMedia(prompt, index)))
-    return text ? [{ type: "text", text }] : []
+    const toolMedia = isToolMedia(prompt, index)
+    const text = stripInternalOpencodeNamespace(formatMessageForCatchUp(message, toolMedia))
+    if (!text) return []
+    const hasText = message.content.some(p => p.type === "text" && p.text.trim().length > 0)
+    return [{
+      role: (toolMedia ? "tool" : message.role) as string,
+      text,
+      bytes: utf8Bytes(text),
+      isToolOnly: message.role === "tool" || toolMedia,
+      isToolCallOnly: message.role === "assistant" && !hasText && message.content.some(p => p.type === "tool-call"),
+      isCheckpoint: text.includes("<conversation-checkpoint>"),
+    }]
   })
+  if (entries.length === 0) return []
+
+  let total = entries.reduce((sum, e) => sum + e.bytes, 0)
+  const setEntryText = (entry: (typeof entries)[number], next: string) => {
+    const nextBytes = utf8Bytes(next)
+    total += nextBytes - entry.bytes
+    entry.text = next
+    entry.bytes = nextBytes
+  }
+
+  if (total > maxBytes) {
+    // Stage 1: shrink pure tool-result entries oldest-first (4 KB -> 1 KB -> stub).
+    for (const cap of COMPACTION_TOOL_TIERS) {
+      if (total <= maxBytes) break
+      for (const entry of entries) {
+        if (total <= maxBytes) break
+        if (!entry.isToolOnly || entry.bytes <= cap) continue
+        setEntryText(entry, truncateUtf8HeadTail(entry.text, cap))
+      }
+    }
+    for (const entry of entries) {
+      if (total <= maxBytes) break
+      if (!entry.isToolOnly) continue
+      const stub = `[${entry.role.toUpperCase()}]: [tool output omitted: ${entry.bytes} bytes]`
+      if (utf8Bytes(stub) < entry.bytes) setEntryText(entry, stub)
+    }
+
+    // Stage 2: shrink tool-call-only assistant entries oldest-first (never clobber prose).
+    for (const entry of entries) {
+      if (total <= maxBytes) break
+      if (!entry.isToolCallOnly || entry.bytes <= COMPACTION_TOOL_CALL_CAP) continue
+      setEntryText(entry, truncateUtf8HeadTail(entry.text, COMPACTION_TOOL_CALL_CAP))
+    }
+
+    // Stage 3: drop oldest non-pinned entries (pin leading checkpoint/small initial user prompt).
+    if (total > maxBytes && entries.length > 1) {
+      const first = entries[0]
+      const pinCap = Math.floor(maxBytes / 4)
+      if (first.isCheckpoint && first.bytes > pinCap && pinCap > 0) {
+        setEntryText(first, truncateUtf8HeadTail(first.text, pinCap))
+      }
+      const pinFirst = (first.isCheckpoint && first.bytes <= pinCap) || (first.role === "user" && first.bytes <= pinCap)
+      const start = pinFirst ? 1 : 0
+      let dropIdx = start
+      let dropped = 0
+      let marker = ""
+      let markerBytes = 0
+      while (entries.length - dropIdx > 1 && total + markerBytes > maxBytes) {
+        total -= entries[dropIdx].bytes
+        dropIdx++
+        dropped++
+        marker = `[... ${dropped} earlier messages omitted ...]`
+        markerBytes = utf8Bytes(marker)
+      }
+      if (dropped > 0) {
+        if (total + markerBytes <= maxBytes) {
+          entries.splice(start, dropped, {
+            role: "system",
+            text: marker,
+            bytes: markerBytes,
+            isToolOnly: false,
+            isToolCallOnly: false,
+            isCheckpoint: false,
+          })
+          total += markerBytes
+        } else {
+          entries.splice(start, dropped)
+        }
+      }
+    }
+
+    // Stage 4: hard UTF-8 clamp so total bytes are strictly <= maxBytes.
+    if (total > maxBytes) {
+      if (maxBytes < entries.length) {
+        const last = entries[entries.length - 1]
+        entries.length = 0
+        const clamped = sliceHeadUtf8(last.text, maxBytes)
+        if (clamped) {
+          entries.push({ ...last, text: clamped, bytes: utf8Bytes(clamped) })
+        }
+      } else {
+        const perEntry = Math.max(1, Math.floor(maxBytes / entries.length))
+        for (const entry of entries) {
+          if (entry.bytes > perEntry) setEntryText(entry, truncateUtf8HeadTail(entry.text, perEntry))
+        }
+      }
+    }
+  }
+
+  return entries.map((entry) => ({ type: "text", text: entry.text }))
 }
 
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
