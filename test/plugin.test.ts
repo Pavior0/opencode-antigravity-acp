@@ -3722,6 +3722,288 @@ describe("Token/context window usage reporting", () => {
     }
   })
 
+  test("does not carry over stale contextTokens into a final stop without a new usage_update", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 92_483, size: 1_048_576,
+        _meta: { antigravity: { turnUsage: { inputTokens: 3924, cachedReadTokens: 88_377, outputTokens: 182, thoughtTokens: 40 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-no-final-update", "execute", {}, new AbortController().signal)
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-no-final-update" }
+      bridge.updateContextSnapshot("usage-no-final-update", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const first = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const parts = await readAllParts(first.stream)
+      expect(parts.at(-1).usage.inputTokens.total).toBe(92_301)
+      expect(parts.at(-1).usage.inputTokens.cacheRead).toBe(88_377)
+      const call = parts.find(p => p.type === "tool-call")
+      const final = await lm.doGenerate({ headers, prompt: [{ role: "tool", content: [{
+        type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output: { type: "text", value: "done" },
+      }] }] })
+      expect(final.usage.inputTokens.total).toBeUndefined()
+      expect(final.usage.outputTokens.total).toBeUndefined()
+      expect(final.providerMetadata?.[ACP_PROVIDER_ID]).toMatchObject({
+        billedUsage: { inputTokens: 3924, cachedReadTokens: 88_377, outputTokens: 182, thoughtTokens: 40 },
+        usageStatus: "partial",
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reconciles residual prompt usage on final stop when no final usage_update arrives", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 100, size: 8192,
+        _meta: { antigravity: { turnUsage: { inputTokens: 90, outputTokens: 10 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-residual", "execute", {}, new AbortController().signal)
+      return { stopReason: "end_turn", usage: { inputTokens: 120, cachedReadTokens: 80, outputTokens: 30, thoughtTokens: 5 } }
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-residual" }
+      bridge.updateContextSnapshot("usage-residual", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const first = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const parts = await readAllParts(first.stream)
+      const call = parts.find(p => p.type === "tool-call")
+      const final = await lm.doGenerate({ headers, prompt: [{ role: "tool", content: [{
+        type: "tool-result", toolCallId: call.toolCallId, toolName: "execute", output: { type: "text", value: "done" },
+      }] }] })
+      expect(final.usage.inputTokens).toEqual({ total: 110, noCache: 30, cacheRead: 80, cacheWrite: undefined })
+      expect(final.usage.outputTokens).toEqual({ total: 20, text: 15, reasoning: 5 })
+      expect(final.providerMetadata?.[ACP_PROVIDER_ID]?.usageStatus).toBe("complete")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("preserves snake_case turnUsage even when used differs from delta or exceeds size", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 301_537, size: 200_000,
+        _meta: { antigravity: { turnUsage: { input_tokens: 4000, cached_read_tokens: 290_000, output_tokens: 500, thought_tokens: 200 } } } })
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "usage-snake-step" },
+      })
+      expect(result.usage.inputTokens).toEqual({ total: 294_000, noCache: 4000, cacheRead: 290_000, cacheWrite: undefined })
+      expect(result.usage.outputTokens).toEqual({ total: 500, text: 300, reasoning: 200 })
+      expect(result.providerMetadata?.[ACP_PROVIDER_ID]?.context).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("does not fall back to uncached contextTokens on duplicate zero-delta turnUsage", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      const same = { inputTokens: 3924, cachedReadTokens: 88_377, outputTokens: 182, thoughtTokens: 40 }
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 92_483, size: 1_048_576, _meta: { antigravity: { turnUsage: same } } })
+      await (bridge as any).handleIncomingMcpCall("usage-dup", "execute", {}, new AbortController().signal)
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 92_483, size: 1_048_576, _meta: { antigravity: { turnUsage: same } } })
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-dup" }
+      bridge.updateContextSnapshot("usage-dup", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const s1 = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const p1 = await readAllParts(s1.stream)
+      const c1 = p1.find(p => p.type === "tool-call")
+      const final = await lm.doGenerate({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c1.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+      ] })
+      expect(final.usage.inputTokens.total).toBeUndefined()
+      expect(final.usage.outputTokens.total).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reconciles full promptResult.usage over pending stepUsage on final stop", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 10_000, size: 128_000,
+        _meta: { antigravity: { turnUsage: { inputTokens: 9000, outputTokens: 1000 } } } })
+      return { stopReason: "end_turn", usage: { inputTokens: 15_000, outputTokens: 1500 } }
+    })
+    try {
+      const result = await bridge.createLanguageModel("gemini-4-neon").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        headers: { "x-opencode-session-id": "usage-final-reconcile" },
+      })
+      expect(result.usage.inputTokens.total).toBe(15_000)
+      expect(result.usage.outputTokens.total).toBe(1500)
+      expect(result.providerMetadata?.[ACP_PROVIDER_ID]?.usageStatus).toBe("complete")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("does not emit undefined context metadata on tool step when used exceeds size", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 301_537, size: 200_000,
+        _meta: { antigravity: { turnUsage: { inputTokens: 4000, cachedReadTokens: 290_000, outputTokens: 500 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-bad-ctx-tool", "execute", {}, new AbortController().signal)
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-bad-ctx-tool" }
+      bridge.updateContextSnapshot("usage-bad-ctx-tool", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const s1 = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const p1 = await readAllParts(s1.stream)
+      const finish = p1.at(-1)
+      expect(finish.usage.inputTokens.total).toBe(294_000)
+      expect(finish.providerMetadata?.[ACP_PROVIDER_ID]?.context).toBeUndefined()
+      const c1 = p1.find(p => p.type === "tool-call")
+      await lm.doGenerate({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c1.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+      ] })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("keeps omitted fields monotonic in reportedUsage across tool steps", async () => {
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 1140, size: 8192,
+        _meta: { antigravity: { turnUsage: { inputTokens: 1000, outputTokens: 100, thoughtTokens: 40 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-mono", "execute", {}, new AbortController().signal)
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 1650, size: 8192,
+        _meta: { antigravity: { turnUsage: { inputTokens: 1500, outputTokens: 150 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-mono", "execute", {}, new AbortController().signal)
+      return { stopReason: "end_turn", usage: { inputTokens: 1500, outputTokens: 150, thoughtTokens: 40 } }
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-mono" }
+      bridge.updateContextSnapshot("usage-mono", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-4-neon")
+      const s1 = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const p1 = await readAllParts(s1.stream)
+      expect(p1.at(-1).usage.outputTokens.reasoning).toBe(40)
+      const c1 = p1.find(p => p.type === "tool-call")
+      const s2 = await lm.doStream({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c1.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+      ] })
+      const p2 = await readAllParts(s2.stream)
+      const c2 = p2.find(p => p.type === "tool-call")
+      const final = await lm.doGenerate({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c2.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+      ] })
+      expect(final.usage.outputTokens.reasoning).toBeUndefined()
+      expect(final.usage.inputTokens.total).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("marks steered turn partial when second prompt omits usage and avoids double-counting", async () => {
+    let prompts = 0
+    const first = Promise.withResolvers<any>()
+    const second = Promise.withResolvers<any>()
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      prompts++
+      if (prompts === 1) {
+        onUpdate(sid, { sessionUpdate: "usage_update", used: 100, size: 8192,
+          _meta: { antigravity: { turnUsage: { inputTokens: 90, outputTokens: 10 } } } })
+        await (bridge as any).handleIncomingMcpCall("usage-steer-partial", "execute", {}, new AbortController().signal)
+        return first.promise
+      }
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 50, size: 8192,
+        _meta: { antigravity: { turnUsage: { inputTokens: 40, outputTokens: 10 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-steer-partial", "execute", {}, new AbortController().signal)
+      return second.promise
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-steer-partial" }
+      bridge.updateContextSnapshot("usage-steer-partial", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const s1 = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const p1 = await readAllParts(s1.stream)
+      const c1 = p1.find(p => p.type === "tool-call")
+      const s2 = await lm.doStream({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c1.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+        { role: "user", content: [{ type: "text", text: "steer" }] },
+      ] })
+      const p2 = await readAllParts(s2.stream)
+      const c2 = p2.find(p => p.type === "tool-call")
+      const finalPromise = lm.doGenerate({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c2.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+      ] })
+      first.resolve({ stopReason: "end_turn", usage: { inputTokens: 90, outputTokens: 10 } })
+      second.resolve({ stopReason: "end_turn" })
+      const final = await finalPromise
+      expect(final.usage.inputTokens.total).toBeUndefined()
+      expect(final.usage.outputTokens.total).toBeUndefined()
+      expect(final.providerMetadata?.[ACP_PROVIDER_ID]?.usageStatus).toBe("partial")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reconciles combined steer prompt usage exactly against emittedUsage without double-counting", async () => {
+    let prompts = 0
+    const first = Promise.withResolvers<any>()
+    const second = Promise.withResolvers<any>()
+    const { bridge } = makeUsageBridge(onUpdate => async sid => {
+      prompts++
+      if (prompts === 1) {
+        onUpdate(sid, { sessionUpdate: "usage_update", used: 100, size: 8192,
+          _meta: { antigravity: { turnUsage: { inputTokens: 90, outputTokens: 10 } } } })
+        await (bridge as any).handleIncomingMcpCall("usage-steer-both", "execute", {}, new AbortController().signal)
+        // Simulate Prompt 1 continuing after steer and emitting an updated cumulative usage frame
+        onUpdate(sid, { sessionUpdate: "usage_update", used: 160, size: 8192,
+          _meta: { antigravity: { turnUsage: { inputTokens: 140, outputTokens: 20 } } } })
+        return first.promise
+      }
+      onUpdate(sid, { sessionUpdate: "usage_update", used: 50, size: 8192,
+        _meta: { antigravity: { turnUsage: { inputTokens: 40, outputTokens: 10 } } } })
+      await (bridge as any).handleIncomingMcpCall("usage-steer-both", "execute", {}, new AbortController().signal)
+      return second.promise
+    })
+    try {
+      const headers = { "x-opencode-session-id": "usage-steer-both" }
+      bridge.updateContextSnapshot("usage-steer-both", { systemText: "", agent: "build",
+        tools: { execute: { description: "Execute", input: { type: "object" } } } })
+      const lm = bridge.createLanguageModel("gemini-helium")
+      const s1 = await lm.doStream({ headers, prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }] })
+      const p1 = await readAllParts(s1.stream)
+      expect(p1.at(-1).usage.inputTokens.total).toBe(90)
+      const c1 = p1.find(p => p.type === "tool-call")
+      const s2 = await lm.doStream({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c1.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+        { role: "user", content: [{ type: "text", text: "steer" }] },
+      ] })
+      const p2 = await readAllParts(s2.stream)
+      // Step 2 emitted Prompt 1's incremental delta (140-90=50, 20-10=10) without double-counting 90/10
+      expect(p2.at(-1).usage.inputTokens.total).toBe(50)
+      expect(p2.at(-1).usage.outputTokens.total).toBe(10)
+      const c2 = p2.find(p => p.type === "tool-call")
+      const finalPromise = lm.doGenerate({ headers, prompt: [
+        { role: "tool", content: [{ type: "tool-result", toolCallId: c2.toolCallId, toolName: "execute", output: { type: "text", value: "done" } }] },
+      ] })
+      first.resolve({ stopReason: "end_turn", usage: { inputTokens: 140, outputTokens: 20 } })
+      second.resolve({ stopReason: "end_turn", usage: { inputTokens: 60, outputTokens: 15 } })
+      const final = await finalPromise
+      // Step 1 (90/10) + Step 2 (50/10) + Final (60/15) === 200/35 exact combined total
+      expect(final.usage.inputTokens.total).toBe(60)
+      expect(final.usage.outputTokens.total).toBe(15)
+      expect(final.providerMetadata?.[ACP_PROVIDER_ID]).toMatchObject({
+        billedUsage: { inputTokens: 200, outputTokens: 35 },
+        usageStatus: "complete",
+      })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("compaction reports prompt usage including separate cache reads and reasoning", async () => {
     for (const usage of [fullUsage, snakeUsage]) {
       const { bridge } = makeUsageBridge(() => async () => ({ stopReason: "end_turn", usage }))

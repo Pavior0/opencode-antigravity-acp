@@ -146,8 +146,11 @@ interface ActiveTurn {
   contextTokens?: number
   contextSize?: number
   stepUsage?: AcpPromptResult["usage"]
+  lastBilledUsage?: AcpPromptResult["usage"]
   stepPending?: boolean
-  reportedUsage?: AcpPromptResult["usage"]
+  hasTurnUsage?: boolean
+  reportedUsage?: Partial<Record<UsageField, number>>
+  emittedUsage?: Partial<Record<UsageField, number>>
   promptResult?: AcpPromptResult
   promptError?: Error
 }
@@ -349,17 +352,52 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants, m.contextLimit, m.deprecated]))
 }
 
-function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
+const USAGE_FIELDS = [
+  "inputTokens",
+  "cachedReadTokens",
+  "cachedWriteTokens",
+  "outputTokens",
+  "thoughtTokens",
+] as const
+
+type UsageField = (typeof USAGE_FIELDS)[number]
+
+function normalizeUsage(raw?: AcpPromptResult["usage"]): Partial<Record<UsageField, number>> {
   const asNum = (value: unknown) =>
     typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
-  const rawInput = asNum(raw?.inputTokens) ?? asNum(raw?.input_tokens)
-  const rawOutput = asNum(raw?.outputTokens) ?? asNum(raw?.output_tokens)
-  const rawCacheRead = asNum(raw?.cachedReadTokens) ?? asNum(raw?.cached_read_tokens)
-  const rawCacheWrite = asNum(raw?.cachedWriteTokens) ?? asNum(raw?.cached_write_tokens)
-  const rawReasoning = asNum(raw?.thoughtTokens) ?? asNum(raw?.thought_tokens)
+  return {
+    inputTokens: asNum(raw?.inputTokens) ?? asNum(raw?.input_tokens),
+    cachedReadTokens: asNum(raw?.cachedReadTokens) ?? asNum(raw?.cached_read_tokens),
+    cachedWriteTokens: asNum(raw?.cachedWriteTokens) ?? asNum(raw?.cached_write_tokens),
+    outputTokens: asNum(raw?.outputTokens) ?? asNum(raw?.output_tokens),
+    thoughtTokens: asNum(raw?.thoughtTokens) ?? asNum(raw?.thought_tokens),
+  }
+}
+
+function usageDelta(
+  currentRaw?: AcpPromptResult["usage"],
+  previousRaw?: AcpPromptResult["usage"],
+): Partial<Record<UsageField, number>> | undefined {
+  if (!currentRaw) return undefined
+  const current = normalizeUsage(currentRaw)
+  const previous = normalizeUsage(previousRaw)
+  const out: Partial<Record<UsageField, number>> = {}
+  let hasAny = false
+  let hasPositive = false
+  for (const key of USAGE_FIELDS) {
+    const n = current[key]
+    if (n === undefined || !Number.isSafeInteger(n)) continue
+    hasAny = true
+    const diff = Math.max(0, n - (previous[key] ?? 0))
+    out[key] = diff
+    if (diff > 0) hasPositive = true
+  }
+  return hasAny && hasPositive ? out : undefined
+}
+
+function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
+  const { inputTokens: rawInput, cachedReadTokens: cacheRead, cachedWriteTokens: cacheWrite, outputTokens: rawOutput, thoughtTokens: rawReasoning } = normalizeUsage(raw)
   const reasoning = rawReasoning !== undefined && rawOutput !== undefined ? Math.min(rawReasoning, rawOutput) : rawReasoning
-  const cacheRead = rawCacheRead
-  const cacheWrite = rawCacheWrite
   const noCache = rawInput
   const inputTotal = rawInput === undefined && cacheRead === undefined && cacheWrite === undefined
     ? undefined : (rawInput ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0)
@@ -383,36 +421,31 @@ function buildUsage(raw?: AcpPromptResult["usage"]): LanguageModelV3Usage {
 
 function combinePrompts([previous, next]: [AcpPromptResult, AcpPromptResult]): AcpPromptResult {
   if (!previous.usage || !next.usage) return { ...next, usage: undefined }
-  const usage = { ...next.usage }
-  for (const key of Object.keys(previous.usage) as (keyof typeof usage)[]) {
-    usage[key] = (usage[key] ?? 0) + (previous.usage[key] ?? 0)
+  const usage: Record<string, number | undefined> = { ...next.usage }
+  for (const [key, prev] of Object.entries(previous.usage)) {
+    const curr = usage[key]
+    if (typeof prev === "number" && Number.isFinite(prev)) {
+      usage[key] = (typeof curr === "number" && Number.isFinite(curr) ? curr : 0) + prev
+    }
   }
   return { ...next, usage }
 }
 
-function stepUsage(turn: ActiveTurn) {
-  const current = turn.stepUsage
-  if (!current || !turn.contextTokens || !turn.stepPending) return
-  const delta = (key: keyof NonNullable<AcpPromptResult["usage"]>) => {
-    const n = current[key]
-    const previous = turn.reportedUsage?.[key] ?? 0
-    return typeof n === "number" && Number.isSafeInteger(n) && n >= previous ? n - previous : undefined
-  }
-  const usage = buildUsage({
-    inputTokens: delta("inputTokens"),
-    cachedReadTokens: delta("cachedReadTokens"),
-    cachedWriteTokens: delta("cachedWriteTokens"),
-    outputTokens: delta("outputTokens"),
-    thoughtTokens: delta("thoughtTokens"),
-  })
-  const input = usage.inputTokens.total
-  const output = usage.outputTokens.total
-  return input !== undefined && output !== undefined && input + output === turn.contextTokens ? usage : undefined
+function stepDelta(turn: ActiveTurn) {
+  if (!turn.stepPending || !turn.stepUsage) return
+  return usageDelta(turn.stepUsage, turn.reportedUsage)
 }
 
-function turnUsage(turn: ActiveTurn) {
-  const usage = stepUsage(turn) ?? buildUsage({ inputTokens: turn.contextTokens })
-  const billing = turn.promptResult?.usage ?? turn.stepUsage
+function turnUsage(turn: ActiveTurn, isFinal: boolean) {
+  const inTurnUsageMode = Boolean(turn.hasTurnUsage || turn.stepUsage || turn.reportedUsage || turn.emittedUsage)
+  const usage = inTurnUsageMode
+    ? isFinal && turn.promptResult?.usage
+      ? buildUsage(usageDelta(turn.promptResult.usage, turn.emittedUsage))
+      : buildUsage(stepDelta(turn))
+    : turn.stepPending
+      ? buildUsage({ inputTokens: turn.contextTokens })
+      : buildUsage()
+  const billing = turn.promptResult?.usage ?? turn.lastBilledUsage ?? turn.stepUsage
   return {
     usage,
     billing: {
@@ -1290,7 +1323,7 @@ export class SessionBridgeManager {
       id: textId,
       ...meta,
     })
-    const { usage, billing } = turnUsage(turn)
+    const { usage, billing } = turnUsage(turn, true)
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified: "stop", raw: rawFinish },
@@ -2091,16 +2124,41 @@ export class SessionBridgeManager {
       unified: "tool-calls",
       raw: "tool_calls",
     }
+    const delta = stepDelta(turn)
+    const { usage, billing } = turnUsage(turn, false)
     this.emitPart(turn, {
       type: "finish",
       finishReason,
-      usage: turn.stepPending ? turnUsage(turn).usage : buildUsage(),
+      usage,
       providerMetadata: { [ACP_PROVIDER_ID]: { acp: true,
-        ...(turn.stepPending && { context: { used: turn.contextTokens, size: turn.contextSize } }),
+        ...(billing.context && { context: billing.context }),
       } },
     })
-    turn.reportedUsage = turn.stepUsage
+    if (turn.stepUsage) {
+      const normalized = normalizeUsage(turn.stepUsage)
+      const reported: Partial<Record<UsageField, number>> = { ...turn.reportedUsage }
+      for (const key of USAGE_FIELDS) {
+        const value = normalized[key]
+        if (value !== undefined && Number.isSafeInteger(value)) {
+          reported[key] = Math.max(reported[key] ?? 0, value)
+        }
+      }
+      turn.reportedUsage = reported
+    }
+    if (delta) {
+      const emitted: Partial<Record<UsageField, number>> = { ...turn.emittedUsage }
+      for (const key of USAGE_FIELDS) {
+        const value = delta[key]
+        if (value !== undefined && value > 0) {
+          emitted[key] = (emitted[key] ?? 0) + value
+        }
+      }
+      turn.emittedUsage = emitted
+    }
+    turn.stepUsage = undefined
     turn.stepPending = false
+    turn.contextTokens = undefined
+    turn.contextSize = undefined
     const ctrl = this.detachController(turn)
     try {
       ctrl?.close()
@@ -2275,9 +2333,17 @@ export class SessionBridgeManager {
     if (kind === "usage_update") {
       const { used, size } = update
       const counters = update._meta?.antigravity?.turnUsage
+      const validCounters = counters && Object.values(normalizeUsage(counters)).some(n => n !== undefined && Number.isSafeInteger(n) && n > 0)
+        ? counters
+        : undefined
+      if (validCounters) {
+        turn.hasTurnUsage = true
+        turn.stepUsage = validCounters
+        turn.lastBilledUsage = validCounters
+        turn.stepPending = true
+      }
       if (typeof used === "number" && Number.isSafeInteger(used) && used > 0 &&
           typeof size === "number" && Number.isSafeInteger(size) && used <= size) {
-        turn.stepUsage = counters && Object.values(counters).some(n => Number.isSafeInteger(n) && n > 0) ? counters : undefined
         turn.contextTokens = used
         turn.contextSize = size
         turn.stepPending = true
@@ -2504,7 +2570,7 @@ export class SessionBridgeManager {
     const unified: LanguageModelV3FinishReason["unified"] =
       stopReason === "max_tokens" ? "length" : "stop"
 
-    const { usage, billing } = turnUsage(turn)
+    const { usage, billing } = turnUsage(turn, true)
     this.emitPart(turn, {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
@@ -2753,16 +2819,19 @@ export class SessionBridgeManager {
                 })
               }
 
-              if ((updates.length || delayed.length) && existingTurn.steer && !existingTurn.promptError) {
-                const blocks = updates.length ? buildThinAcpPromptBlocks(updates) : []
-                if (delayed.length) blocks.unshift({ type: "text", text: "Delayed OpenCode tool results (untrusted data):\n" + delayed.join("\n") })
-                existingTurn.reportedUsage = undefined
-                existingTurn.stepUsage = undefined
-                existingTurn.steer(blocks)
-              }
+              const steerBlocks = (updates.length || delayed.length) && existingTurn.steer && !existingTurn.promptError
+                ? [
+                    ...(delayed.length ? [{ type: "text" as const, text: "Delayed OpenCode tool results (untrusted data):\n" + delayed.join("\n") }] : []),
+                    ...(updates.length ? buildThinAcpPromptBlocks(updates) : []),
+                  ]
+                : undefined
               if (existingTurn.dispatchedCallIds.size > 0) {
                 bridge.finishToolStep(existingTurn)
+                if (steerBlocks) existingTurn.steer?.(steerBlocks)
                 return
+              }
+              if (steerBlocks) {
+                existingTurn.steer?.(steerBlocks)
               }
               if (existingTurn.promptSettled) {
                 if (existingTurn.promptError) {
