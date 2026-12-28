@@ -1,4 +1,5 @@
 import { prepareAgent, type RestrictedAgent } from "./agy-plugin.js"
+import { acpFailure } from "./acp-errors.js"
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
@@ -172,6 +173,15 @@ export interface AcpPromptResult {
 }
 
 export const FALLBACK_MODELS: readonly AcpDiscoveredModel[] = [
+  {
+    id: "gemini-helium",
+    name: "Gemini Helium",
+    family: "gemini-helium",
+    defaultAcpModelId: "gemini-helium-medium",
+    variants: ["low", "medium", "high", "xhigh"].map(level => ({
+      id: level, acpModelId: `gemini-helium-${level}`, thoughtLevel: level,
+    })),
+  },
   {
     id: "gemini-4-neon",
     name: "Gemini 4 Neon",
@@ -543,6 +553,7 @@ export class AcpProcess {
   private proc: ChildProcessWithoutNullStreams
   private nextId = 1
   private pending = new Map<number, PendingRpc>()
+  private readonly verifiedSessions = new Map<string, symbol>()
   private buffer = ""
   private decoder = new StringDecoder("utf8")
   private stderrDecoder = new StringDecoder("utf8")
@@ -558,7 +569,8 @@ export class AcpProcess {
   static async start(options: AcpProcessOptions) {
     if (!options.agent) return new AcpProcess(options)
     const binaryPath = options.binaryPath ?? resolveAgyBinary()
-    const guard = await prepareAgent(binaryPath, buildAgySpawnEnv())
+    if (options.extraDirs?.length) throw new Error("Restricted agents require a single verified workspace")
+    const guard = await prepareAgent(binaryPath, buildAgySpawnEnv(), options.cwd)
     try {
       return new AcpProcess({ ...options, binaryPath }, guard)
     } catch (err) {
@@ -568,6 +580,7 @@ export class AcpProcess {
   }
 
   get restricted() { return this.options.agent !== undefined }
+  get isolated() { return this.guard?.isolated ?? false }
 
   constructor(private readonly options: AcpProcessOptions, private readonly guard?: Awaited<ReturnType<typeof prepareAgent>>) {
     if (options.agent && !guard) throw new Error("Restricted agents require AcpProcess.start")
@@ -585,7 +598,7 @@ export class AcpProcess {
     this.proc = spawn(
       binary,
       args,
-      buildAgySpawnOptions(guard ? { ...options, cwd: guard.directory } : options),
+      buildAgySpawnOptions(guard ? { ...options, cwd: guard.cwd } : options),
     ) as ChildProcessWithoutNullStreams
 
     this.proc.stdin.on("error", (err) => {
@@ -757,7 +770,7 @@ export class AcpProcess {
         const err = new Error(
           typeof msg.error.message === "string"
             ? `${msg.error.message}${msg.error.code !== undefined ? ` (ACP code ${msg.error.code})` : ""}`
-            : JSON.stringify(msg.error),
+            : `ACP request failed (ACP code ${msg.error.code ?? "unknown"})`,
         )
         ;(err as any).acpCode = msg.error.code
         ;(err as any).acpData = msg.error.data
@@ -954,7 +967,7 @@ export class AcpProcess {
   private sessionSetupPayload({ cwd, mcpServers = [], systemPromptAppend }: AcpSessionSetup) {
     const eager = this.eagerMcp && mcpServers.some(server => server.name === "opencode")
       ? { eagerMcpServers: ["opencode"] } : undefined
-    const payload = { cwd: this.guard?.directory ?? cwd, mcpServers, ...(eager && { _meta: { antigravity: eager } }) }
+    const payload = { cwd: this.guard?.cwd ?? cwd, mcpServers, ...(eager && { _meta: { antigravity: eager } }) }
     if (!systemPromptAppend) return payload
     if (this.appendMode === "standard") {
       return {
@@ -969,16 +982,24 @@ export class AcpProcess {
   }
 
   private async open(method: "session/new" | "session/fork" | "session/resume", params: AcpSessionSetup, sessionId?: string) {
+    if (method === "session/resume" && sessionId) this.verifiedSessions.delete(sessionId)
+    await this.guard?.checkWorkspace(params.cwd)
     const result = await this.request(method, { ...this.sessionSetupPayload(params), sessionId }, STARTUP_TIMEOUT_MS)
     if (method === "session/resume" && result?.sessionId !== undefined && result.sessionId !== sessionId) {
       throw new Error("Unexpected session/resume ID")
     }
     await this.guard?.verify(method, sessionId)
+    await this.guard?.checkWorkspace(params.cwd)
     if (method === "session/fork" && (!result?.sessionId || result.sessionId === sessionId)) {
       throw new Error("Invalid session/fork response")
     }
     const mode = result?.configOptions?.find((option: { id: string }) => option.id === "mode")?.currentValue ?? result?.modes?.currentModeId
     if (this.restricted && mode && mode !== "default") await this.setMode(result.sessionId ?? sessionId, "default")
+    if (this.guard) {
+      const id = result?.sessionId ?? (method === "session/resume" ? sessionId : undefined)
+      if (typeof id !== "string" || !id) throw new Error("Missing restricted ACP session ID")
+      this.verifiedSessions.set(id, Symbol())
+    }
     this.hasThoughtLevel = result?.configOptions?.some((option: { id: string }) => option.id === "thought_level") ?? false
     return result
   }
@@ -1039,25 +1060,34 @@ export class AcpProcess {
       return await this.request("authenticate", payload, STARTUP_TIMEOUT_MS)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
+      if (acpFailure(err)) throw err
       if (/Method not found|Unsupported client method|-32601/.test(msg)) return undefined
       if (/already (authenticated|logged in|signed in)/i.test(msg)) return undefined
       throw err
     }
   }
 
-  prompt(
+  async prompt(
     sessionId: string,
     prompt: readonly AcpContentBlock[],
     options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ): Promise<AcpPromptResult> {
+    if (this.guard) {
+      const verified = this.verifiedSessions.get(sessionId)
+      if (!verified) throw new Error("Unverified restricted ACP session")
+      await this.guard.checkWorkspace(this.options.cwd)
+      // Cancellation or close can arrive while the filesystem checks are pending.
+      if (this.verifiedSessions.get(sessionId) !== verified) throw new DOMException("Prompt cancelled", "AbortError")
+    }
     return this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal)
   }
 
   notifyCancel(sessionId: string): void {
-    this.notify("session/cancel", { sessionId })
+    void this.cancel(sessionId)
   }
 
   cancel(sessionId: string): Promise<boolean> {
+    if (this.verifiedSessions.has(sessionId)) this.verifiedSessions.set(sessionId, Symbol())
     const ok = this.write({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })
     return Promise.resolve(ok)
   }
@@ -1084,6 +1114,7 @@ export class AcpProcess {
   }
 
   closeSession(sessionId: string): Promise<any> {
+    this.verifiedSessions.delete(sessionId)
     return this.request("session/close", { sessionId }, 5_000).catch(() => undefined)
   }
 

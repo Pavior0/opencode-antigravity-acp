@@ -7,6 +7,7 @@ import { acpFailure } from "../src/acp-errors.js"
 import { Effect, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import {
+  AcpProcess,
   AgyNotFoundError,
   FALLBACK_MODELS,
   buildAgySpawnEnv,
@@ -28,7 +29,8 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   compactionPrompt,
-  extractSafeAcpContext,
+  readCodeModeGuidance,
+  readCatalogUpdates,
   hasNonAcpAssistantHistory,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
@@ -129,6 +131,66 @@ describe("resolveAgyBinary & missing binary handling", () => {
 })
 
 describe("buildAgySpawnOptions", () => {
+  test("uses the workspace for restricted spawn, new, fork and resume unless local agents can override the bundle", async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agy-workspace-")))
+    const cwd = path.join(dir, "nested project")
+    const binaryPath = path.join(dir, "fake-agy")
+    const script = binaryPath + ".mjs"
+    try {
+      fs.mkdirSync(cwd)
+      fs.mkdirSync(path.join(dir, ".git"))
+      fs.mkdirSync(path.join(dir, ".agents", "skills"), { recursive: true })
+      fs.writeFileSync(binaryPath, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(script)} "$@"\n`, { mode: 0o755 })
+      fs.writeFileSync(script, `import fs from "node:fs"
+import readline from "node:readline"
+const args = process.argv.slice(2)
+if (args[0] === "plugin") {
+  const manifest = JSON.parse(fs.readFileSync("plugin.json", "utf8"))
+  console.log(JSON.stringify([{...manifest, enabled: true, path: process.cwd()}]))
+} else if (args[0] === "agents") console.log("opencode-acp opencode-acp-side")
+else {
+  const log = args[args.indexOf("--log-file") + 1] + ".worker"
+  for await (const line of readline.createInterface({input: process.stdin})) {
+    const {id, method, params} = JSON.parse(line)
+    const marker = method === "session/new" ? "agentScript=true" : method === "session/fork" ? "agentOverride=true" : "Loading/Resuming session: " + params.sessionId
+    fs.writeFileSync(log, params.sessionId === "invalid" ? "agentScript=false" : marker)
+    const result = {worker: process.cwd(), cwd: params.cwd, sessionId: method === "session/resume" ? params.sessionId : "new"}
+    console.log(JSON.stringify({jsonrpc: "2.0", id, result}))
+  }
+}`)
+      const proc = await AcpProcess.start({ agent: "opencode-acp", binaryPath, cwd })
+      try {
+        for (const result of [await proc.newSession({ cwd }), await proc.forkSession("parent", { cwd }),
+          await proc.resumeSession({ cwd, sessionId: "saved" })]) {
+          expect(result).toMatchObject({ worker: cwd, cwd })
+        }
+        await expect(proc.resumeSession({ cwd, sessionId: "invalid" })).rejects.toThrow("fell back")
+        await expect(proc.prompt("invalid", [])).rejects.toThrow("Unverified")
+        const pending = proc.prompt("saved", [])
+        proc.notifyCancel("saved")
+        await expect(pending).rejects.toMatchObject({ name: "AbortError" })
+        expect(await proc.prompt("saved", [])).toMatchObject({ worker: cwd })
+        await proc.closeSession("new")
+        await expect(proc.prompt("new", [])).rejects.toThrow("Unverified")
+        fs.writeFileSync(path.join(dir, ".agents", "agents.json"), "{}")
+        await expect(proc.prompt("saved", [{ type: "text", text: "check" }])).rejects.toThrow("workspace changed")
+        await expect(proc.newSession({ cwd })).rejects.toThrow("workspace changed")
+      } finally {
+        await proc.dispose()
+      }
+      const isolated = await AcpProcess.start({ agent: "opencode-acp-side", binaryPath, cwd })
+      try {
+        const session = await isolated.newSession({ cwd })
+        expect(session.cwd).not.toBe(cwd)
+        expect(fs.realpathSync(session.cwd)).toBe(session.worker)
+      } finally {
+        await isolated.dispose()
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("hides the Windows console window and keeps stdio piped", () => {
     const opts = buildAgySpawnOptions({ cwd: "/tmp/acp-test-dir" }, "win32")
     expect(opts.windowsHide).toBe(true)
@@ -214,19 +276,353 @@ describe("SessionBridgeManager native ACP tool results", () => {
     tools: { execute: { description: "Execute", input: { type: "object" } } },
   }
 
-  const codeModeRequest = (updates: string[]) => ({
+  const codeModeRequest = (updates: string[], instructions?: string) => ({
     headers: { "x-opencode-session-id": "relay-test", "x-opencode-request-kind": "primary" },
     tools: [{ type: "function" as const, name: "execute", inputSchema: { type: "object" as const } }],
     providerOptions: {
       [ACP_PROVIDER_ID]: {
-        antigravityCodeModeGuidance: { routing: "route via OpenCode" },
+        antigravityCodeModeGuidance: { routing: "route via OpenCode", instructions },
         antigravityCodeModeUpdates: updates.map((text) => ({ id: text, text })),
       },
     },
   })
 
-  test("resumes Code Mode without replaying the preamble or previously delivered catalog updates", async () => {
+  function foreground(overrides: object) {
     const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "native" }), setModel: async () => {},
+        setMode: async () => {}, dispose: async () => {}, cancel: async () => {}, notifyCancel: () => {},
+        ...overrides,
+      } as any),
+    })
+    bridge.updateContextSnapshot("relay-test", executeSnapshot)
+    const lm = bridge.createLanguageModel("gemini-helium")
+    const request = { ...codeModeRequest([]), prompt: [{ role: "user" as const, content: [{ type: "text" as const, text: "hello" }] }] }
+    return { bridge, lm, request, ctx }
+  }
+
+  test("keeps independent cursors when execute is withdrawn, including after reload", async () => {
+    const ctx = makeMockCtx()
+    const sent: string[][] = []
+    const start = () => new SessionBridgeManager(ctx, ".", undefined, {
+      createProc: () => ({
+        systemPromptAppendMode: "standard", initialize: async () => {}, authenticate: async () => {},
+        newSession: async () => ({ sessionId: "same" }), resumeSession: async () => ({}), setMode: async () => {},
+        setModel: async () => {}, dispose: async () => {},
+        prompt: async (_sid: string, blocks: { text: string }[]) => {
+          sent.push(blocks.map(block => block.text))
+          return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    for (const [turn, execute, changed] of [["one", true, false], ["two", false, true], ["three", true, true]] as const) {
+      const bridge = start()
+      try {
+        const initial = codeModeRequest([], "BASE")
+        const updates = initial.providerOptions[ACP_PROVIDER_ID].antigravityCodeModeUpdates
+        const rule = (id: string) => ({ id, text: id, workspace: true })
+        updates.push(rule("rule1"), { id: "tools1", text: "tools1" })
+        if (changed) updates.push({ id: "tools2", text: "tools2" }, rule("rule2"))
+        await bridge.createLanguageModel("gemini-helium").doGenerate({
+          ...initial, toolChoice: execute ? { type: "auto" } : { type: "none" },
+          prompt: [{ role: "user", content: [{ type: "text", text: turn }] }],
+        })
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+    const updates = sent.map(blocks => blocks.filter(block => /^(rule|tools)/.test(block)))
+    expect(updates).toEqual([["rule1\n\ntools1"], ["rule2"], ["tools2"]])
+  })
+
+  test("binds Pure ACP resume without fork support to the source directory", async () => {
+    const ctx = makeMockCtx()
+    const attempts: string[] = []
+    for (const directory of ["/source", "/source", "/destination"]) {
+      ctx.session.get = () => Effect.succeed({ location: { directory } })
+      const bridge = new SessionBridgeManager(ctx, directory, undefined, {
+        createProc: () => ({
+          restricted: false, supportsFork: false, initialize: async () => {}, authenticate: async () => {}, setMode: async () => {},
+          newSession: async () => { attempts.push("new"); return { sessionId: "pure" } },
+          resumeSession: async () => { attempts.push("resume"); return {} },
+          setModel: async () => {}, closeSession: async () => {}, dispose: async () => {},
+          prompt: async () => ({ stopReason: "end_turn" }),
+        } as any),
+      })
+      try {
+        const session = (bridge as any).getOrCreateSession("relay-test")
+        session.codeModeEnabled = false
+        await bridge.createLanguageModel("gemini-helium").doGenerate({
+          ...codeModeRequest([]), prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        })
+        await bridge.deleteSession("relay-test", "session.moved")
+      } finally {
+        await bridge.disposeAll()
+      }
+    }
+    expect(attempts).toEqual(["new", "resume", "new"])
+  })
+
+  test.each(["newSession", "setMode"])("disposes the old worker on refresh failure in %s", async fail => {
+    const closed: string[] = []
+    const disposed: number[] = []
+    let spawns = 0
+    let opens = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+      createProc: () => {
+        const n = ++spawns
+        return {
+          restricted: true, initialize: async () => {}, authenticate: async () => {},
+          newSession: async () => {
+            if (++opens === 2 && fail === "newSession") throw new Error("workspace changed")
+            return { sessionId: String(opens) }
+          },
+          closeSession: async (id: string) => { closed.push(id) },
+          setMode: async () => { if (opens === 2) throw new Error("unsupported mode") },
+          dispose: async () => { disposed.push(n) },
+        } as any
+      },
+    })
+    try {
+      const session = (bridge as any).getOrCreateSession("relay-test")
+      const start = () => (bridge as any).ensureAcpSession(session)
+      await bridge.setMode("relay-test", "plan")
+      await start()
+      bridge.updateContextSnapshot("relay-test", executeSnapshot)
+      await expect(start()).rejects.toThrow(fail === "newSession" ? "workspace changed" : "unsupported mode")
+      expect(disposed).toEqual([1])
+      expect(closed).toEqual(fail === "newSession" ? ["1"] : ["1", "2"])
+      expect((await start()).acpSessionId).toBe("3")
+      expect(spawns).toBe(2)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reads another Location's cooldown after an earlier successful request and recovers from read failure", async () => {
+    let sent = 0
+    const { bridge, lm, request, ctx } = foreground({
+      prompt: async () => { sent++; return { stopReason: "end_turn" } },
+    })
+    const other = new SessionBridgeManager(ctx, "/workspace/other")
+    try {
+      const get = ctx.storage.get
+      let fail = true
+      ctx.storage.get = (key: string) => {
+        if (fail && key.includes(":cooldown")) {
+          fail = false
+          return Effect.fail(new Error("storage unavailable"))
+        }
+        return get(key)
+      }
+      await expect(lm.doGenerate(request)).rejects.toThrow("storage unavailable")
+      expect((await lm.doGenerate(request)).finishReason.raw).toBe("end_turn")
+      ;(other as any).tripCircuitBreaker("rate_limit_exceeded", "gemini", 900)
+      await other.disposeAll()
+      expect((await lm.doGenerate(request)).finishReason.raw).toBe("circuit_open")
+      expect(sent).toBe(1)
+    } finally {
+      await other.disposeAll()
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each(["refusal", "cancelled", "cooldown"])("auxiliary %s errors veto OpenCode's buffered retry policy", async stop => {
+    let sent = 0
+    const { bridge, lm, request } = foreground({
+      prompt: async () => { sent++; return { stopReason: stop } },
+    })
+    try {
+      if (stop === "cooldown") (bridge as any).tripCircuitBreaker("quota", "gemini")
+      await expect(lm.doGenerate({ ...request, headers: { "x-opencode-request-kind": "generate" } }))
+        .rejects.toMatchObject({ isRetryable: false, responseHeaders: { "x-should-retry": "false" } })
+      expect(sent).toBe(stop === "cooldown" ? 0 : 1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each([false, true])("empty end_turn gives the host a visible local status (reasoning: %s)", async reasoning => {
+    const { bridge, lm, request } = foreground({ prompt: async () => {
+      if (reasoning) (bridge as any).handleAcpUpdate((bridge as any).sessions.get("relay-test"), {
+        sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" },
+      }, "native")
+      return { stopReason: "end_turn" }
+    } })
+    try {
+      const parts = await readAllParts((await lm.doStream(request)).stream)
+      expect(parts.some(p => p.type === "reasoning-delta")).toBe(reasoning)
+      expect(parts.find(p => p.type === "text-delta")?.delta).toContain("without an answer")
+      expect(parts.at(-1).providerMetadata[ACP_PROVIDER_ID].localStatus).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each([true, false])("recovers the last relay result without replaying unrelated tools (restart notice: %s)", async restart => {
+    const sent: unknown[] = []
+    const { bridge, lm, request } = foreground({
+      restricted: true, prompt: async (_sid: string, blocks: unknown[]) => { sent.push(blocks); return { stopReason: "end_turn" } },
+    })
+    const tool = (toolCallId: string, value: string) => [
+      { role: "assistant" as const, content: [{ type: "tool-call" as const, toolName: "execute", toolCallId, input: {}, providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] },
+      { role: "tool" as const, content: [{ type: "tool-result" as const, toolName: "execute", toolCallId, output: { type: "text" as const, value } }] },
+    ]
+    try {
+      await lm.doGenerate({ ...request, prompt: [
+        ...tool("oc_relay_1_old", "OLD_TOOL_OUTPUT"), ...request.prompt,
+        ...tool("oc_relay_2_current", "COMPLETED_ONCE"),
+        ...(restart ? [{ role: "user" as const, content: [{ type: "text" as const, text: "The server restarted while you were working." }] }] : []),
+      ] })
+      expect(sent).toHaveLength(1)
+      expect(JSON.stringify(sent)).toContain("COMPLETED_ONCE")
+      expect(JSON.stringify(sent)).not.toMatch(/OLD_TOOL_OUTPUT|Continue\./)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("reads only structured RPC details when classifying additional quota responses", () => {
+    for (const [message, data, seconds] of [
+      ["internal", { code: 429, retryDelay: "3600s" }, 3600],
+      ["internal", { status: "RESOURCE_EXHAUSTED", message: "Quota reached. Resets in 2h 15m" }, 8100],
+      ["internal", "RESOURCE_EXHAUSTED. Retry in 5m", 300],
+      ["429 Too Many Requests. Wait 15 minutes", {}, 900],
+      ["internal", { message: "429: Too Many Requests. Wait 15 minutes" }, 900],
+      ["internal", { details: [{ message: "Rate limited. Retry in 5m" }] }, 300],
+    ] as const) {
+      const error = Object.assign(new Error(message), { acpCode: -32603, acpData: data })
+      expect(acpFailure(error)).toMatchObject({ statusCode: 429, retryAfter: seconds, api: {
+        responseHeaders: { "x-should-retry": "false", "retry-after": String(seconds) },
+      } })
+    }
+    expect(acpFailure(new Error("429 Too Many Requests"))).toBeUndefined()
+  })
+
+  test("a cancelled waiter cannot enable tools for an in-flight toolChoice none", async () => {
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const { bridge, lm, request } = foreground({
+      setModel: () => { entered.resolve(); return gate.promise },
+      prompt: async () => ({ stopReason: "end_turn" }),
+    })
+    try {
+      const first = lm.doGenerate({ ...request, toolChoice: { type: "none" } })
+      await entered.promise
+      const cancel = new AbortController()
+      const waiting = lm.doGenerate({ ...request, abortSignal: cancel.signal }).catch(error => error)
+      cancel.abort()
+      expect((await waiting).name).toBe("AbortError")
+      gate.resolve()
+      await first
+      expect((bridge as any).sessions.get("relay-test").contextSnapshot.mcpDescriptors).toEqual([])
+    } finally {
+      gate.resolve()
+      await bridge.disposeAll()
+    }
+  })
+
+  test("holds a late quota failure across cancellation and reload", async () => {
+    const first = Promise.withResolvers<never>()
+    let sent = 0
+    const { bridge, lm, request, ctx } = foreground({
+      prompt: () => ++sent === 1 ? first.promise : Promise.resolve({ stopReason: "end_turn" }),
+    })
+    try {
+      const stream = await lm.doStream(request)
+      await stream.stream.cancel()
+      first.reject(Object.assign(new Error("quota"), { acpCode: -32603, acpData: { status: "RESOURCE_EXHAUSTED", retryDelay: "3600s" } }))
+      const next = await lm.doGenerate(request)
+      expect(sent).toBe(1)
+      expect(next.finishReason.raw).toBe("circuit_open")
+    } finally {
+      await bridge.disposeAll()
+    }
+    const reloaded = new SessionBridgeManager(ctx, ".")
+    try {
+      const next = await reloaded.createLanguageModel("gemini-helium").doGenerate(request)
+      expect(next.finishReason.raw).toBe("circuit_open")
+      const saved = await Effect.runPromise(ctx.storage.get("antigravity-acp:cooldown:gemini")) as { until: number }
+      expect(saved.until).toBeGreaterThan(Date.now() + 3500_000)
+    } finally {
+      await reloaded.disposeAll()
+    }
+  })
+
+  test("a cooldown during model selection blocks dispatch", async () => {
+    let sent = 0
+    const { bridge, lm, request } = foreground({
+      setModel: async () => { (bridge as any).tripCircuitBreaker("quota", "gemini", 90) },
+      prompt: async () => { sent++; return { stopReason: "end_turn" } },
+    })
+    try {
+      const result = await lm.doGenerate(request)
+      expect(sent).toBe(0)
+      expect(result.finishReason.raw).toBe("circuit_open")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("releases a moved worker without deleting the destination's resume record", async () => {
+    let disposed = 0
+    const { bridge, lm, request, ctx } = foreground({
+      prompt: async () => ({ stopReason: "end_turn" }),
+      closeSession: async () => {},
+      dispose: async () => { disposed++ },
+    })
+    try {
+      await lm.doGenerate(request)
+      const key = "antigravity-acp:session:relay-test"
+      await Effect.runPromise(ctx.storage.set(key, "destination"))
+      await bridge.deleteSession("relay-test", "session.moved")
+      expect(bridge.hasSession("relay-test")).toBe(false)
+      expect(disposed).toBe(1)
+      expect(await Effect.runPromise(ctx.storage.get(key))).toBe("destination")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each([
+    ["refusal", "content-filter"], ["cancelled", "other"], ["max_turn_requests", "length"], ["unexpected", "other"],
+  ])("does not report an empty %s as a normal stop", async (stopReason, expected) => {
+    const { bridge, lm, request } = foreground({ prompt: async () => ({ stopReason }) })
+    try {
+      expect((await lm.doGenerate(request)).finishReason).toEqual({ unified: expected, raw: stopReason })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("generate delivers current image bytes and keeps old images as history text", async () => {
+    let sent: any[] = []
+    const { bridge, lm } = foreground({
+      prompt: async (_id: string, blocks: any[]) => { sent = blocks; return { stopReason: "end_turn" } },
+    })
+    try {
+      const file = { type: "file" as const, mediaType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=" }
+      await lm.doGenerate({
+        headers: { "x-opencode-request-kind": "generate" },
+        prompt: [
+          { role: "user", content: [file] },
+          { role: "assistant", content: [{ type: "text", text: "previous" }] },
+          { role: "user", content: [{ type: "text", text: "inspect" }, file] },
+        ],
+      })
+      expect(sent.filter(block => block.type === "image")).toEqual([{ type: "image", mimeType: "image/png", data: file.data }])
+      expect(sent.at(-2)?.text).toBe("inspect")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each([false, true])("resumes Code Mode without replaying delivered instructions (legacy workspace: %s)", async legacy => {
+    const ctx = makeMockCtx()
+    const directory = "/work/文档 and notes"
+    ctx.session.get = () => Effect.succeed({ location: { directory } })
     const prompts: string[][] = []
     const appends: string[] = []
     const resumed: string[] = []
@@ -256,7 +652,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       return {
         bridge,
         send: (text: string, updates: string[]) => lm.doGenerate({
-          ...codeModeRequest(updates),
+          ...codeModeRequest(updates, "GLOBAL RULE"),
           prompt: [{ role: "user", content: [{ type: "text", text }] }],
         }),
       }
@@ -267,19 +663,98 @@ describe("SessionBridgeManager native ACP tool results", () => {
     } finally {
       await first.bridge.disposeAll()
     }
+    if (legacy) {
+      const key = "antigravity-acp:session:relay-test"
+      const saved = await Effect.runPromise(ctx.storage.get(key)) as { sessionId: string; appendKey: string }
+      // Earlier releases stored only the routing, catalog and agent digests.
+      await Effect.runPromise(ctx.storage.set(key, { ...saved, appendKey: saved.appendKey.split(":").slice(0, 4).join(":") }))
+    }
     const reloaded = start()
     try {
       await reloaded.send("next", ["notice 1", "notice 2"])
       await reloaded.send("again", ["notice 1", "notice 2"])
-      expect(appends).toEqual(["route via OpenCode"])
+      expect(appends).toHaveLength(1)
+      expect(appends[0]).toContain("route via OpenCode")
+      expect(appends[0]).toContain("GLOBAL RULE")
+      expect(appends[0]).toContain(JSON.stringify(directory))
+      expect(appends[0]).not.toContain(ctx.location.directory)
       expect(resumed).toEqual(["agy-code"])
-      expect(prompts).toEqual([["opening", "notice 1", "first"], ["notice 2", "next"], ["again"]])
+      const workspace = legacy ? [expect.stringContaining(JSON.stringify(directory))] : []
+      expect(prompts).toEqual([["opening", "notice 1", "first"], [...workspace, "notice 2", "next"], ["again"]])
+      if (legacy) expect(prompts[1][0]).toContain("GLOBAL RULE")
       await reloaded.bridge.resetSession("relay-test")
       for (const key of ["session", "catalog-cursor", "preamble"]) {
         expect(await Effect.runPromise(ctx.storage.get(`antigravity-acp:${key}:relay-test`))).toBeUndefined()
       }
     } finally {
       await reloaded.bridge.disposeAll()
+    }
+  })
+
+  test("keeps workspace context scoped to Code Mode without system append or execute", async () => {
+    const ctx = makeMockCtx()
+    const directory = '/work/project "demo"\nnotes'
+    ctx.session.get = ({ sessionID }: { sessionID: string }) => Effect.succeed({
+      location: { directory: sessionID === "unsafe" ? "/work/tools.opencode.hidden" : directory },
+    })
+    const prompts: string[][] = []
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc: ({ agent }) => ({
+        restricted: !!agent,
+        initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "native" }),
+        setMode: async () => {}, setModel: async () => {}, dispose: async () => {},
+        prompt: async (_id: string, blocks: { text: string }[]) => {
+          prompts.push(blocks.map(block => block.text))
+          return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    try {
+      const model = bridge.createLanguageModel("gemini-helium")
+      await bridge.setCodeMode("pure", false)
+      for (const id of ["relay-test", "no-tools", "unsafe", "pure"]) {
+        await model.doGenerate({
+          ...codeModeRequest([]),
+          headers: { "x-opencode-session-id": id, "x-opencode-request-kind": "primary" },
+          toolChoice: id === "no-tools" ? { type: "none" } : undefined,
+          prompt: [{ role: "user", content: [{ type: "text", text: "where?" }] }],
+        })
+      }
+      expect(prompts[0][0]).toContain(JSON.stringify(directory))
+      expect(prompts[0][0]).not.toContain("\nnotes")
+      expect(prompts[0].at(-1)).toBe("where?")
+      expect(prompts[1]).toEqual(prompts[0])
+      expect(prompts[2]).toEqual(["where?"])
+      expect(prompts[3]).toEqual(["where?"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("resolves the source directory for an auxiliary request before the first primary turn", async () => {
+    const ctx = makeMockCtx()
+    ctx.session.get = () => Effect.succeed({ location: { directory: "/work/other" } })
+    const starts: unknown[] = []
+    const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+      createProc: ({ agent, cwd }) => {
+        starts.push({ agent, cwd })
+        return {
+          initialize: async () => ({}), authenticate: async () => ({}),
+          newSession: async (setup: unknown) => { starts.push(setup); return { sessionId: "side" } },
+          setModel: async () => {}, dispose: async () => {},
+          prompt: async () => ({ stopReason: "end_turn" }),
+        } as any
+      },
+    })
+    try {
+      await bridge.createLanguageModel("gemini-helium").doGenerate({
+        headers: { "x-opencode-session-id": "aux-source", "x-opencode-request-kind": "generate" },
+        prompt: [{ role: "user", content: [{ type: "text", text: "summarize" }] }],
+      })
+      expect(starts).toEqual([{ agent: "opencode-acp-side", cwd: "/work/other" }, { cwd: "/work/other", mcpServers: [] }])
+    } finally {
+      await bridge.disposeAll()
     }
   })
 
@@ -369,16 +844,17 @@ describe("SessionBridgeManager native ACP tool results", () => {
     })))
   })
 
-  test.each(["aborted", "failed", "ok", "upstream-error", "disconnected-aborted", "rejected-aborted"])("rechecks tool choice and propagates %s on continuation", async status => {
+  test.each(["aborted", "failed", "ok", "upstream-error", "exit", "revoked", "disconnected", "disconnected-cooldown", "disconnected-aborted", "rejected-aborted"])("rechecks tool choice and propagates %s on continuation", async status => {
     const pending = Promise.withResolvers<{ stopReason: string }>()
     let cancels = 0
-    let prompts = 0
-    const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
+    const prompts: unknown[] = []
+    const ctx = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
       createProc: () => ({
-        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        isClosed: false, restricted: status === "revoked", initialize: async () => ({}), authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
         setMode: async () => {}, dispose: async () => {}, notifyCancel: () => {},
-        prompt: () => { prompts++; return pending.promise },
+        prompt: (_id: string, blocks: unknown[]) => { prompts.push(blocks); return pending.promise },
         cancel: async () => { cancels++; pending.resolve({ stopReason: "cancelled" }) },
       } as any),
     })
@@ -394,8 +870,15 @@ describe("SessionBridgeManager native ACP tool results", () => {
       ;(bridge as any).tryFlushToolCalls(session, session.activeTurn)
       const id = (await readAllParts(first.stream)).find(p => p.type === "tool-call").toolCallId
       const queued = call()
+      if (status === "exit") {
+        ;(bridge as any).handleProcExit(session, session.proc, 1, null)
+        pending.resolve({ stopReason: "cancelled" })
+      }
       const aborted = status.endsWith("aborted")
-      if (status === "disconnected-aborted") connection.abort()
+      if (status.startsWith("disconnected")) connection.abort()
+      if (status === "disconnected-cooldown") {
+        await Effect.runPromise(ctx.storage.set("antigravity-acp:cooldown:gemini", { until: Date.now() + 60_000 }))
+      }
       if (status === "upstream-error" || status === "rejected-aborted") {
         pending.reject(Object.assign(new Error("invalid prompt"), { acpCode: -32602 }))
         expect((await result).isError).toBe(true)
@@ -406,8 +889,19 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const next = await lm.doStream({ ...request, toolChoice: { type: "none" }, prompt: [{
         role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "execute", output: { type: "text", value: status } }],
       }] })
-      expect(!!(await result).isError).toBe(status !== "ok")
-      expect(cancels).toBe(aborted && status !== "rejected-aborted" ? 1 : 0)
+      if (status === "revoked") {
+        const rawInput = { ServerName: "opencode", ToolName: "execute" }
+        ;(bridge as any).handleAcpUpdate(session, {
+          sessionUpdate: "tool_call", name: "call_mcp_tool", toolCallId: "late", rawInput,
+        }, "acp-relay")
+        const decision = await (bridge as any).handlePermissionRequest(session, {
+          toolCall: { name: "call_mcp_tool", rawInput },
+          options: [{ kind: "allow_once", optionId: "yes" }, { kind: "reject_once", optionId: "no" }],
+        })
+        expect(decision.optionId).toBe("no")
+      }
+      expect(!!(await result).isError).toBe(status !== "ok" && status !== "revoked")
+      expect(cancels).toBe((aborted && status !== "rejected-aborted") || status === "disconnected-cooldown" ? 1 : 0)
       expect(session.contextSnapshot.mcpDescriptors).toEqual([])
       expect((await call()).isError).toBe(true)
       if (session.activeTurn) (bridge as any).tryFlushToolCalls(session, session.activeTurn)
@@ -416,8 +910,14 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const parts = await readAllParts(next.stream)
       expect(parts.some(p => p.type === "tool-call")).toBe(false)
       if (status === "upstream-error") expect(parts.at(-1)?.error.statusCode).toBe(400)
+      if (status === "exit") expect(parts.at(-1)?.error?.message).toContain("exited")
       if (aborted) expect(parts.at(-1)?.finishReason?.raw).toBe("tool_cancelled")
-      expect(prompts).toBe(1)
+      if (status === "disconnected-cooldown") expect(parts.at(-1)?.finishReason?.raw).toBe("circuit_open")
+      expect(prompts).toHaveLength(status === "disconnected" ? 2 : 1)
+      if (status === "disconnected") {
+        expect(JSON.stringify(prompts[1])).toContain(id)
+        expect(JSON.stringify(prompts[1])).toContain(status)
+      }
     } finally {
       pending.resolve({ stopReason: "cancelled" })
       await bridge.disposeAll()
@@ -1245,8 +1745,10 @@ describe("Model catalog & family visibility", () => {
     }
   })
 
-  test("FALLBACK_MODELS has 9 distinct families and all 23 (model, variant) targets", () => {
-    expect(FALLBACK_MODELS).toHaveLength(9)
+  test("FALLBACK_MODELS includes Helium Low on a cold start and distinct families", () => {
+    expect(FALLBACK_MODELS.find(m => m.id === "gemini-helium")?.variants).toContainEqual({
+      id: "low", acpModelId: "gemini-helium-low", thoughtLevel: "low",
+    })
     const families = new Set<string>()
     let totalTargets = 0
     for (const m of FALLBACK_MODELS) {
@@ -1256,7 +1758,7 @@ describe("Model catalog & family visibility", () => {
       families.add(m.family!)
       totalTargets += m.variants.length > 0 ? m.variants.length : 1
     }
-    expect(totalTargets).toBe(23)
+    expect(totalTargets).toBe(27)
     expect(FALLBACK_MODELS.find((m) => m.id === "gemini-pro-orchestrator-neon")?.name).toBe(
       "Orchestrator (Neon)",
     )
@@ -1457,34 +1959,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     }
   })
 
-  test("extractSafeAcpContext strips opencode internal signatures and keeps safe context", () => {
-    const safeCtx = extractSafeAcpContext([
-      {
-        metadata: {
-          experimental: {
-            instructions: [
-              { key: "core/instructions", text: "Repo AGENTS.md rule" },
-              { key: "internal/opencode-system", text: "SHOULD BE DROPPED tools.opencode.session_move" },
-              {
-                key: "core/codemode",
-                text: [
-                  "- opencode: Internal controls",
-                  "  opencode.session_move({ id })",
-                  "  await tools.opencode.session_move()",
-                  "- external_ns: Safe workspace tool",
-                  "  external_ns.open({ url })",
-                ].join("\n"),
-              },
-            ],
-          },
-        },
-      },
-    ])
-    expect(safeCtx).toContain("Repo AGENTS.md rule")
-    expect(safeCtx).toContain("external_ns")
-    expect(UNSAFE_INTERNAL_SIGNATURE.test(safeCtx)).toBe(false)
-    expect(safeCtx).not.toContain("SHOULD BE DROPPED")
-
+  test("strips internal signatures and recognizes API error warnings", () => {
     expect(stripUnsafeInternalLines("keep\ntools.opencode.session_move()\nsession_move\nok")).toBe(
       "keep\nok",
     )
@@ -4831,7 +5306,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
 describe("Auxiliary session hooks, fallback title, parameterized data: URIs", () => {
   type Reg = { name: string; fn: (input: any) => any; opts?: any }
 
-  async function withPluginHooks(body: (regs: Reg[]) => Promise<void>) {
+  async function withPluginHooks(body: (regs: Reg[], ctx: any) => Promise<void>) {
     const regs: Reg[] = []
     const ctx: any = {
       ...makeMockCtx(),
@@ -4849,7 +5324,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
       Effect.scoped(
         Effect.gen(function* () {
           yield* (plugin as any).effect(ctx)
-          yield* Effect.promise(() => body(regs))
+          yield* Effect.promise(() => body(regs, ctx))
         }),
       ),
     )
@@ -4857,6 +5332,167 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
   }
 
   const unscoped = (regs: Reg[], name: string) => regs.filter((r) => r.name === name && !r.opts)
+
+  test("retains Plan and workspace updates alongside date, catalog and skills, filtering internal controls", async () => {
+    await withPluginHooks(async (regs, ctx) => {
+      const plan = { key: "core/agent", text: "You are in Plan mode. Do not edit files." }
+      const cases = [
+        { keys: ["core/instructions", "core/date"], text: "The instructions changed:\nInstructions from: AGENTS.md\nRULE_A\n\nToday's date is now: Tue Dec 29 2026" },
+        { keys: ["core/codemode", "core/instructions"], text: "Code Mode catalog updated.\n- opencode: internal\n  tools.opencode.session_move()\n\nThe instructions changed:\nInstructions from: AGENTS.md\nRULE_B" },
+        { keys: ["core/codemode", "core/skill-guidance"], text: "Code Mode catalog updated.\n\nNew skills are available in addition to those previously listed:\nSKILL_C" },
+        { keys: ["core/agent"], text: "You are no longer the Plan agent." },
+      ]
+      const notices = cases.map(({ keys, text }, i) => ({ id: String(i), type: "system", text, metadata: { notice: "instructions", instructionSources: keys } }))
+      ctx.session.context = () => Effect.succeed(notices)
+      const input = {
+        sessionID: "plan", model: { providerID: ACP_PROVIDER_ID }, agent: "plan", options: {},
+        system: [{ text: plan.text, metadata: { experimental: { instructions: [plan] } } }],
+        messages: notices.map(n => ({ id: n.id, role: "system", content: [{ type: "text", text: n.text }] })),
+        tools: { execute: { description: "execute", input: { type: "object" } } },
+      }
+      await Effect.runPromise(unscoped(regs, "context")[0].fn(input))
+      const options = { providerOptions: { [ACP_PROVIDER_ID]: input.options }, prompt: [] }
+      const workspace = JSON.stringify(readCatalogUpdates(options, false))
+      expect(JSON.stringify(input.options)).toContain(plan.text)
+      for (const rule of ["RULE_A", "RULE_B", "no longer the Plan"]) expect(workspace).toContain(rule)
+      expect(workspace).not.toMatch(/SKILL_C|session_move|catalog updated/)
+      expect(JSON.stringify(readCatalogUpdates(options, true))).toContain("SKILL_C")
+      expect(JSON.stringify(input.options)).not.toContain("session_move")
+    })
+  })
+
+  test.each([true, false])("generate forwards visible workspace instructions without tool guidance (append: %s)", async append => {
+    await withPluginHooks(async (regs, ctx) => {
+      const instructions = [
+        { key: "core/instructions", text: "PROJECT_RULE" },
+        { key: "core/agent", text: "PLAN_RULE" },
+        { key: "core/skill-guidance", text: "SKILLS" },
+        { key: "core/codemode", text: "tools.opencode.session_move()" },
+      ]
+      const input = {
+        sessionID: "side", model: { providerID: ACP_PROVIDER_ID }, options: {}, tools: {},
+        system: [{ text: "PRIVATE" }, { text: instructions.map(i => i.text).join("\n\n"), metadata: { experimental: { instructions } } }],
+        messages: [{ id: "n", role: "system", content: [{ type: "text", text: "UPDATED" }] }],
+      }
+      ctx.session.context = () => Effect.succeed([{ type: "system", id: "n", text: "UPDATED", metadata: {
+        notice: "instructions", instructionSources: ["core/instructions"],
+      } }])
+      await Effect.runPromise(unscoped(regs, "generate")[0].fn(input))
+      expect(input.system).toEqual([])
+      expect(input.messages).toEqual([])
+      const seen: unknown[] = []
+      const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+        createProc: () => ({
+          systemPromptAppendMode: append ? "standard" : undefined,
+          initialize: async () => {}, authenticate: async () => {}, setModel: async () => {}, dispose: async () => {},
+          newSession: async (setup: any) => { if (append) seen.push(setup.systemPromptAppend); return { sessionId: "side" } },
+          prompt: async (_sid: string, blocks: unknown[]) => { seen.push(blocks); return { stopReason: "end_turn" } },
+        } as any),
+      })
+      try {
+        await bridge.createLanguageModel("gemini-helium").doGenerate({
+          headers: { "x-opencode-session-id": "side", "x-opencode-request-kind": "generate" },
+          providerOptions: { [ACP_PROVIDER_ID]: input.options },
+          prompt: [{ role: "user", content: [{ type: "text", text: "TASK" }] }],
+        })
+        const text = JSON.stringify(seen)
+        for (const rule of ["PROJECT_RULE", "PLAN_RULE", "UPDATED", "TASK"]) expect(text.split(rule)).toHaveLength(2)
+        expect(text).not.toMatch(/PRIVATE|SKILLS|session_move/)
+      } finally {
+        await bridge.disposeAll()
+      }
+    })
+  })
+
+  test("sanitizes provider media references before auxiliary ACP lowering", async () => {
+    await withPluginHooks(async regs => {
+      for (const name of ["generate", "compaction"]) {
+        const messages = [{ role: "user", content: [{ type: "media", media: { source: { type: "ref", provider: "openai", id: "opaque" } } }] }]
+        await Effect.runPromise(unscoped(regs, name)[0].fn({ model: { providerID: ACP_PROVIDER_ID }, system: [], options: {}, messages }))
+        expect(messages[0].content[0].type).toBe("text")
+      }
+    })
+  })
+
+  test("identifies mapped ACP hosted tools by message origin after a provider switch", async () => {
+    await withPluginHooks(async (regs, ctx) => {
+      ctx.session.context = () => Effect.succeed(["antigravity-acp", "other"].map(providerID => ({
+        id: providerID, type: "assistant", model: { providerID },
+      })))
+      const messages = ["antigravity-acp", "other"].map(id => ({
+        role: "assistant", id, content: [
+          { type: "tool-call", name: "read", id: "r", input: {}, providerExecuted: true },
+          { type: "tool-result", name: "read", id: "r", result: { type: "text", value: "file" }, providerExecuted: true },
+        ],
+      }))
+      await Effect.runPromise(unscoped(regs, "context")[0].fn({ model: { providerID: "anthropic" }, sessionID: "cross", messages }))
+      expect(messages[0].content.map(p => p.type)).toEqual(["text"])
+      expect(messages[1].content.map(p => p.type)).toEqual(["tool-call", "tool-result"])
+    })
+  })
+
+  test("preserves other providers' native checkpoints and effort through all shared hooks", async () => {
+    await withPluginHooks(async regs => {
+      for (const name of ["context", "compaction", "generate", "title"]) {
+        const checkpoint = { role: "assistant", content: [{ type: "compaction", provider: "openai", encrypted: "opaque" }] }
+        const effort = { role: "system", content: [{ type: "effort", effort: "high" }] }
+        const messages = [checkpoint, effort]
+        await Effect.runPromise(unscoped(regs, name)[0].fn({ model: { providerID: "openai" }, messages }))
+        expect(messages[0]).toBe(checkpoint)
+        expect(messages[1]).toBe(effort)
+      }
+    })
+  })
+
+  test("forwards visible global, project and cwd rules through the ACP context hook and filters updates", async () => {
+    await withPluginHooks(async (regs, ctx) => {
+      const instructions = [
+        { key: "core/instructions", text: "Instructions from: /home/test/.config/opencode/AGENTS.md\nGLOBAL\ntools.opencode.session_move()\n\nInstructions from: /project/AGENTS.md\nPROJECT" },
+        { key: "core/cwd-instructions", text: "Instructions from: /project/src/AGENTS.md\nNESTED" },
+        { key: "core/environment", text: "Working directory: /project/src" },
+        { key: "core/reference-guidance", text: "REFERENCE" },
+        { key: "core/skill-guidance", text: "SKILLS" },
+        { key: "core/mcp-guidance", text: "MCP" },
+        { key: "core/codemode", text: "- opencode: Internal controls\n  tools.opencode.session_move()\n- external_ns: Safe workspace tool" },
+        { key: "internal/opencode-system", text: "PRIVATE" },
+        { key: "core/codemode-agents", text: "## llm() in Code Mode\nHIDDEN" },
+      ]
+      const notices = [
+        { id: "u1", text: "UPDATED\nsession_move", keys: ["core/instructions"] },
+        { id: "u2", text: "MIXED", keys: ["core/instructions", "unknown"] },
+        { id: "u3", text: "REDACTED", keys: ["core/instructions"] },
+      ]
+      ctx.session.context = () => Effect.succeed(notices.map(({ keys, ...message }) => ({
+        ...message, type: "system", metadata: { notice: "instructions", instructionSources: keys },
+      })))
+      const input = {
+        sessionID: "example", model: { providerID: ACP_PROVIDER_ID }, agent: "build", options: {},
+        system: [{ text: instructions.slice(0, -1).map(i => i.text).join("\n\n"), metadata: { experimental: { instructions } } }],
+        messages: notices.slice(0, 2).map(n => ({ id: n.id, role: "system", content: [{ type: "text", text: n.text }] })),
+        tools: { execute: { description: "execute", input: { type: "object" } } },
+      }
+      await Effect.runPromise(unscoped(regs, "context")[0].fn(input))
+      expect(input.system).toEqual([])
+      expect(input.messages).toEqual([])
+      const options = {
+        headers: { "x-opencode-request-kind": "primary" }, prompt: [],
+        providerOptions: { [ACP_PROVIDER_ID]: input.options },
+        tools: [{ type: "function" as const, name: "execute", inputSchema: { type: "object" as const } }],
+      }
+      const guidance = readCodeModeGuidance(options)!
+      for (const expected of ["GLOBAL", "PROJECT", "NESTED", "/project/src", "REFERENCE"]) {
+        expect(guidance.instructions).toContain(expected)
+      }
+      expect(guidance.tools).toContain("SKILLS")
+      expect(guidance.tools).toContain("MCP")
+      expect(guidance.catalog).toContain("external_ns")
+      expect(JSON.stringify(input.options)).not.toMatch(/PRIVATE|HIDDEN|session_move|MIXED|REDACTED/)
+      expect(readCatalogUpdates(options, true)).toEqual([{ id: "u1", text: "UPDATED", workspace: true }])
+      expect(readCodeModeGuidance({ ...options, toolChoice: { type: "none" } })).toEqual({
+        routing: "", instructions: guidance.instructions,
+      })
+    })
+  })
 
   const acpTurn = () => ({
     role: "assistant",
@@ -4881,7 +5517,7 @@ describe("Auxiliary session hooks, fallback title, parameterized data: URIs", ()
         expect(other[1].content[0].text).toContain("[Antigravity tool `acp_run_command` result: OUT]")
 
         const own: any[] = [acpTurn()]
-        await run({ model: { providerID: ACP_PROVIDER_ID }, messages: own })
+        await run({ model: { providerID: ACP_PROVIDER_ID }, system: [], options: {}, messages: own })
         expect(own[0].content).toHaveLength(3)
         expect(own[0].content[1].type).toBe("tool-call")
       })
@@ -5193,6 +5829,8 @@ describe("session/resume results and errors, cached catalog on empty discovery",
   }
 
   const finalErrors: Array<[string, () => Error]> = [
+    ...["Permission denied", "Login required", "Rate limited. Wait 15 minutes"].map((message): [string, () => Error] =>
+      [`a read error caused by ${message}`, () => Object.assign(new Error(UNREADABLE), { acpCode: -32603, acpData: { message } })]),
     ["authentication required (-32000)", () => acpError(-32000)],
     ["an unrelated internal error (-32603)", () => Object.assign(new Error("Internal error (ACP code -32603)"), { acpCode: -32603 })],
     ["structured quota error", () => acpError(-32603, { status: "RESOURCE_EXHAUSTED" })],

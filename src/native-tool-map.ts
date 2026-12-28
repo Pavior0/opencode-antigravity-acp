@@ -74,6 +74,12 @@ const toolMappings: readonly ToolMapping[] = [
   },
 ]
 
+const mappedNames = new Set(toolMappings.map(mapping => mapping.toolName))
+
+export function isMappedNativeTool(name: string) {
+  return mappedNames.has(name)
+}
+
 const normalizeKey = (key: string) => key.replace(/_/g, "").toLowerCase()
 
 function fields(value: unknown) {

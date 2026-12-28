@@ -25,7 +25,7 @@ function retryHint(data: unknown) {
 
 function retrySeconds(message: string, data: unknown, now: number) {
   const details = data && typeof data === "object" && "details" in data && Array.isArray(data.details) ? data.details : []
-  const delays = [retryHint(data), ...details.map(retryHint), textDelay(message, now)]
+  const delays = [retryHint(data), ...details.map(retryHint), ...message.split("\n").map(line => textDelay(line, now))]
   let longest = 0
   for (const delay of delays) {
     if (delay && Number.isSafeInteger(delay) && delay > longest && now + delay * 1000 <= 8.64e15) longest = delay
@@ -39,7 +39,7 @@ function textDelay(message: string, now: number) {
     const seconds = Math.ceil((Date.parse(reset[1]) - now) / 1000)
     if (seconds > 0) return seconds
   }
-  const delay = /\b(?:retry[- ]after|retry in|try again in|resets? in|available in)\s*[:=]?\s*(\d(?:[^\n.;]|\.(?=\d))*)/i.exec(message)?.[1]
+  const delay = /\b(?:retry[- ]after|retry in|try again in|resets? in|available in|wait(?: for)?)\s*[:=]?\s*(\d(?:[^\n.;]|\.(?=\d))*)/i.exec(message)?.[1]
   if (!delay) return
   let seconds = 0
   for (const item of delay.matchAll(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])/gi)) {
@@ -50,25 +50,59 @@ function textDelay(message: string, now: number) {
   return Math.ceil(seconds)
 }
 
+function rpcText(value: unknown): string {
+  if (typeof value === "string") return value
+  if (!value || typeof value !== "object") return ""
+  const fields = []
+  if ("code" in value && (typeof value.code === "number" || typeof value.code === "string")) fields.push(`code ${value.code}`)
+  if ("status" in value && typeof value.status === "string") fields.push(value.status)
+  if ("message" in value && typeof value.message === "string") fields.push(value.message)
+  if ("reason" in value && typeof value.reason === "string") fields.push(value.reason)
+  return fields.join("\n")
+}
+
+// OpenCode's adapter reconstructs a Response and discards isRetryable.
+function apiError(cause: unknown, statusCode: number, code: string, message: string, retryAfter?: number) {
+  return new APICallError({
+    message,
+    statusCode,
+    responseBody: JSON.stringify({ error: { code, message } }),
+    responseHeaders: { "x-should-retry": "false", ...(retryAfter ? { "retry-after": String(retryAfter) } : {}) },
+    url: "acp://agy",
+    requestBodyValues: {},
+    isRetryable: false,
+    cause,
+  })
+}
+
+export function auxiliaryError(error: unknown) {
+  if (APICallError.isInstance(error)) return error
+  const message = error instanceof Error ? error.message : "Antigravity auxiliary request failed"
+  return apiError(error, 502, "acp_auxiliary_error", message)
+}
+
 export function acpFailure(error: unknown, now = Date.now()) {
   if (!(error instanceof Error) || APICallError.isInstance(error)) return
   const rpc = "acpCode" in error || "acpData" in error
   const data = "acpData" in error ? error.acpData : undefined
-  const status = data && typeof data === "object" && "status" in data ? data.status : undefined
-  const message = error.message.trim()
-  const warning = API_ERROR_ABORT_PATTERN.test(message)
+  const details = data && typeof data === "object" && "details" in data ? data.details : undefined
+  const summary = error.message.trim()
+  const warning = API_ERROR_ABORT_PATTERN.test(summary)
+  // RPC details can contain private data. Use selected fields only for classification.
+  const message = rpc ? [summary, rpcText(data), ...(Array.isArray(details) ? details : [details]).map(rpcText)].join("\n") : summary
   const context = /context(?: length| window)? (?:limit |length )?exceeded|context_length_exceeded|prompt (?:is )?too long|exceeds? (?:the )?(?:maximum )?token limit/i.test(message)
   let statusCode: number
   let code: string
-  if (status === "UNAUTHENTICATED" || ("acpCode" in error && error.acpCode === -32000) ||
-      /^(?:authentication required|not logged in)\b/i.test(message) || ((rpc || warning) && /UNAUTHENTICATED|code 401/i.test(message))) {
+  if (("acpCode" in error && error.acpCode === -32000) ||
+      /^(?:authentication required|not logged in)\b/i.test(summary) ||
+      ((rpc || warning) && /UNAUTHENTICATED|code 401\b|(?:authentication|login) required|not (?:authenticated|logged in)/i.test(message))) {
     statusCode = 401
     code = "authentication_error"
-  } else if (status === "PERMISSION_DENIED" || ((rpc || warning) && /PERMISSION_DENIED|code 403/i.test(message))) {
+  } else if ((rpc || warning) && /PERMISSION[_ ]DENIED|code 403\b|\b403[: ]+Forbidden\b/i.test(message)) {
     statusCode = 403
     code = "permission_denied"
-  } else if (status === "RESOURCE_EXHAUSTED" || ((warning || rpc) &&
-      /RESOURCE_EXHAUSTED|code 429|quota (?:limit )?reached|usage limit reached|quota[_ ]exceeded|rate limit exceeded/i.test(message))) {
+  } else if ((warning || rpc) &&
+      /RESOURCE_EXHAUSTED|code 429\b|\bToo Many Requests\b|quota (?:limit )?reached|usage limit reached|quota[_ ]exceeded|rate[_ -]limit(?:ed|[_ ]exceeded)\b/i.test(message)) {
     statusCode = 429
     code = /quota (?:limit )?reached|usage limit reached|quota[_ ]exceeded/i.test(message) ? "quota_exceeded" : "rate_limit_exceeded"
   } else if ((rpc || warning) && (context || /invalid prompt/i.test(message))) {
@@ -80,17 +114,8 @@ export function acpFailure(error: unknown, now = Date.now()) {
   } else return
 
   const retryAfter = statusCode === 429 || statusCode === 503 ? retrySeconds(message, data, now) : undefined
-  const detail = retryAfter ? `${message} (retry after ${new Date(now + retryAfter * 1000).toLocaleString()})` : message
-  const api = new APICallError({
-    message: detail,
-    statusCode,
-    responseBody: JSON.stringify({ error: { code, message: detail } }),
-    responseHeaders: retryAfter ? { "retry-after": String(retryAfter) } : undefined,
-    url: "acp://agy",
-    requestBodyValues: {},
-    isRetryable: false,
-    cause: error,
-  })
+  const detail = retryAfter ? `${summary} (retry after ${new Date(now + retryAfter * 1000).toLocaleString()})` : summary
+  const api = apiError(error, statusCode, code, detail, retryAfter)
   return { api, statusCode, code, retryAfter, rpc }
 }
 

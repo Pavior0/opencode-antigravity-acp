@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
-import { readFile, readdir, mkdtemp, rm } from "node:fs/promises"
+import { lstat, mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 
@@ -47,13 +47,58 @@ async function checkPlugin(binary: string, env: NodeJS.ProcessEnv) {
   }
 }
 
-export async function prepareAgent(binary: string, env: NodeJS.ProcessEnv) {
+async function present(path: string) {
+  try {
+    await lstat(path)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ENOENT"
+  }
+}
+
+// https://antigravity.google/docs/customization-discovery
+// Workspace agents outrank installed agents. Manifests can point outside the repository.
+async function workspaceFolders(start: string) {
+  const folders: string[] = []
+  for (let dir = start; ; dir = dirname(dir)) {
+    folders.push(dir)
+    if (await present(join(dir, ".git")) || await present(join(dir, ".jj"))) return folders
+    if (dir === dirname(dir)) return [start]
+  }
+}
+
+const executableCustomizations = new Set(["agents", "plugins", "agents.json", "plugins.json", "hooks.json", "mcp_config.json"])
+
+async function requiresIsolation(cwd: string) {
+  for (const dir of await workspaceFolders(cwd)) {
+    if (await present(join(dir, ".gemini", "config.json"))) return true
+    for (const name of [".agents", ".agent", "_agents", "_agent"]) {
+      try {
+        const entries = await readdir(join(dir, name))
+        if (entries.some(entry => executableCustomizations.has(entry.toLowerCase()))) return true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return true
+      }
+    }
+  }
+  return false
+}
+
+export async function prepareAgent(binary: string, env: NodeJS.ProcessEnv, cwd: string) {
   installing ??= checkPlugin(binary, env).finally(() => { installing = undefined })
   await installing
+  const workspace = await realpath(cwd)
+  const isolated = await requiresIsolation(workspace)
   const directory = await mkdtemp(join(tmpdir(), "opencode-agy-"))
   return {
-    directory,
+    cwd: isolated ? directory : cwd,
+    isolated,
     log: join(directory, "acp.log"),
+    async checkWorkspace(requested: string) {
+      if (requested !== cwd || await realpath(requested) !== workspace || (!isolated && await requiresIsolation(workspace))) {
+        throw new Error("The agy workspace changed. Reset the ACP session before continuing.")
+      }
+    },
     async verify(method: string, sessionId?: string) {
       // agy silently runs the default agent on lookup failure; ACP does not report the selected agent.
       const marker = method === "session/new" ? "agentScript=true" :

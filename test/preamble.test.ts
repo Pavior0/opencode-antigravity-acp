@@ -385,7 +385,7 @@ test("warm start then reload resumes without re-injecting the preamble", async (
   ])
 })
 
-test("pre-upgrade resume (stored id, no marker) does not inject into history", async () => {
+test("Pure ACP starts fresh when a legacy session lacks a directory binding and history verification", async () => {
   writeFileSync(preamblePath, "preamble")
   const shared: Required<SharedBridgeState> = {
     storage: new Map<string, string>(),
@@ -397,17 +397,20 @@ test("pre-upgrade resume (stored id, no marker) does not inject into history", a
   try {
     await bridge.setCodeMode(sessionID, false)
     // Seed after setCodeMode: resetSession wipes stored ids.
-    // Seed after setCodeMode: resetSession wipes stored ids.
     shared.storage.set("antigravity-acp:session:oc-session", "agy-0")
     await send([user("first"), assistant("Earlier ACP reply", true), user("follow-up")])
   } finally {
     await bridge.disposeAll()
   }
 
-  expect(shared.newSessions).toEqual([])
-  expect(shared.resumeAttempts).toEqual(["agy-0"])
-  expect(shared.prompts).toEqual([{ id: "agy-0", blocks: [text("follow-up")] }])
-  expect(shared.storage.get("antigravity-acp:preamble:oc-session")).toBe("agy-0")
+  expect(shared.newSessions).toEqual(["agy-1"])
+  expect(shared.resumeAttempts).toEqual([])
+  expect(shared.prompts[0].blocks).toEqual([
+    text("preamble"),
+    expect.objectContaining({ text: expect.stringContaining("[Historical assistant]: Earlier ACP reply") }),
+    text("follow-up"),
+  ])
+  expect(shared.storage.get("antigravity-acp:preamble:oc-session")).toBe("agy-1")
 })
 
 test("a failed first prompt retries with the preamble still pending", async () => {

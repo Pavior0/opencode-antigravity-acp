@@ -1,4 +1,6 @@
 import { Plugin } from "@opencode/plugin/effect"
+import type { SessionContext, SessionRequest } from "@opencode/plugin/effect/session"
+import { isMappedNativeTool } from "./native-tool-map.js"
 import { Effect, FiberSet, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
@@ -10,6 +12,8 @@ import {
   catalogUpdateText,
   CODE_MODE_INSTRUCTIONS,
   extractCodeModeInstructions,
+  instructionText,
+  instructionUpdates,
   safeAgentsGuidance,
   stripInternalOpencodeNamespace,
   sanitizeForAcpModel,
@@ -132,6 +136,67 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      const sanitizeHistory = Effect.fnUntraced(function* (input: SessionRequest) {
+        if (input.model.providerID === ACP_PROVIDER_ID) return sanitizeForAcpModel(input.messages)
+        // OpenCode drops provider metadata across providers. A mapped name alone cannot prove origin.
+        const mapped = input.messages.some(message => message.role === "assistant" && message.id &&
+          message.content.some(part => (part.type === "tool-call" || part.type === "tool-result") &&
+            part.providerExecuted && isMappedNativeTool(part.name)))
+        const origins = mapped ? yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+          Effect.map(messages => new Set<string>(messages.flatMap(message =>
+            message.type === "assistant" && message.model.providerID === ACP_PROVIDER_ID ? [message.id] : []))),
+          Effect.orElseSucceed(() => undefined),
+        ) : undefined
+        sanitizeForNonAcpModel(input.messages, origins)
+      })
+      const applyInstructions = Effect.fnUntraced(function* (input: SessionContext, execute: boolean) {
+        const sources = extractCodeModeInstructions(input.system)
+        const visible = new Map<string, string>()
+        for (const message of input.messages) {
+          if (message.role === "system" && message.id) {
+            visible.set(message.id, message.content.map(part => part.type === "text" ? part.text : "").join(""))
+          }
+        }
+        if (visible.size) {
+          const notices = yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
+            Effect.map((messages) => messages.filter((message) => message.type === "system")),
+            Effect.orElseSucceed(() => undefined),
+          )
+          if (!notices) sources.clear()
+          else {
+            const updates = []
+            for (const message of notices) {
+              if (message.metadata?.notice !== "instructions" || visible.get(message.id) !== message.text) continue
+              const keys = message.metadata?.instructionSources
+              if (Array.isArray(keys)) {
+                for (const update of instructionUpdates(message.text, keys, execute)) {
+                  updates.push({ id: update.workspace ? message.id : `${message.id}:tools`, ...update })
+                }
+              }
+              if (execute && (!Array.isArray(keys) || keys.includes(CODE_MODE_AGENTS_INSTRUCTIONS))) {
+                const agents = Array.isArray(keys) && keys.length === 1
+                  ? safeAgentsGuidance(message.text, input.tools) : undefined
+                if (agents) sources.set(CODE_MODE_AGENTS_INSTRUCTIONS, agents)
+                else sources.delete(CODE_MODE_AGENTS_INSTRUCTIONS)
+              }
+              if (execute && (!Array.isArray(keys) || keys.includes(CODE_MODE_INSTRUCTIONS))) {
+                updates.push({ id: `${message.id}:catalog`, text: catalogUpdateText(message.text, Array.isArray(keys) ? keys : []) })
+              }
+            }
+            input.options[CODE_MODE_UPDATES_OPTION] = updates
+          }
+        }
+        const catalog = sources.get(CODE_MODE_INSTRUCTIONS)
+        const agents = sources.get(CODE_MODE_AGENTS_INSTRUCTIONS)
+        input.options[CODE_MODE_GUIDANCE_OPTION] = {
+          instructions: instructionText(sources, "workspace"),
+          tools: execute ? instructionText(sources, "tools") : undefined,
+          routing: execute ? CODE_MODE_ROUTING : "",
+          catalog: execute && catalog ? stripInternalOpencodeNamespace(catalog) : undefined,
+          agents: execute && agents ? safeAgentsGuidance(agents, input.tools) : undefined,
+        }
+      })
+
       const verifiedCheckpoints = new Map<string, string>()
       yield* ctx.session.hook("context", (input) =>
         Effect.gen(function* () {
@@ -150,50 +215,12 @@ export default Plugin.define({
               }
             }
             bridge.captureToolResults(input.sessionID, input.messages)
-            sanitizeForAcpModel(input.messages as any[])
+            sanitizeForAcpModel(input.messages)
             const { codeModeEnabled, busy } = bridge.getState(input.sessionID)
-            if (!busy) bridge.updateContextSnapshot(input.sessionID, {
-              systemText: "",
-              agent: input.agent,
-              tools: input.tools,
-            })
             const returningToolResult = busy && input.messages.at(-1)?.role === "tool"
-            if (codeModeEnabled && !returningToolResult && Object.hasOwn(input.tools, "execute")) {
-              const sources = extractCodeModeInstructions(input.system)
-              if (input.messages.some((message) => message.role === "system")) {
-                const notices = yield* ctx.session.context({ sessionID: input.sessionID }).pipe(
-                  Effect.map((messages) => messages.filter((message) => message.type === "system")),
-                  Effect.orElseSucceed(() => undefined),
-                )
-                if (!notices) sources?.clear()
-                else {
-                  const updates = []
-                  for (const message of notices) {
-                    if (message.metadata?.notice !== "instructions") continue
-                    const keys = message.metadata?.instructionSources
-                    if (!Array.isArray(keys) || keys.includes(CODE_MODE_AGENTS_INSTRUCTIONS)) {
-                      const agents = Array.isArray(keys) && keys.length === 1
-                        ? safeAgentsGuidance(message.text, input.tools) : undefined
-                      if (agents) sources?.set(CODE_MODE_AGENTS_INSTRUCTIONS, agents)
-                      else sources?.delete(CODE_MODE_AGENTS_INSTRUCTIONS)
-                    }
-                    if (!Array.isArray(keys) || keys.includes(CODE_MODE_INSTRUCTIONS)) {
-                      updates.push({ id: message.id, text: catalogUpdateText(message.text, Array.isArray(keys) ? keys : []) })
-                    }
-                  }
-                  input.options[CODE_MODE_UPDATES_OPTION] = updates
-                }
-              }
-              const catalog = sources?.get(CODE_MODE_INSTRUCTIONS)
-              const agents = sources?.get(CODE_MODE_AGENTS_INSTRUCTIONS)
-              input.options[CODE_MODE_GUIDANCE_OPTION] = {
-                routing: CODE_MODE_ROUTING,
-                catalog: catalog && stripInternalOpencodeNamespace(catalog),
-                agents: agents && safeAgentsGuidance(agents, input.tools),
-              }
-            }
+            if (codeModeEnabled && !returningToolResult) yield* applyInstructions(input, Object.hasOwn(input.tools, "execute"))
             // The OpenCode AI SDK adapter wraps chronological system messages as
-            // user text. Only the sanitized catalog notices belong in an ACP handoff.
+            // user text. Forward only allowlisted instruction sources and updates.
             input.messages = input.messages.filter((message) => message.role !== "system")
             input.system = []
             // Pure ACP still keeps `question` so agy's ask_question can be answered.
@@ -202,25 +229,21 @@ export default Plugin.define({
               input.tools = question ? { question } : {}
             }
           } else {
-            sanitizeForNonAcpModel(input.messages as any[])
+            yield* sanitizeHistory(input)
           }
         }),
       )
 
-      // Compaction, generate and title requests do not run `context`: the host hands their message list to
-      // their own hook. Without this, an ACP-hosted tool call stays a tool call in the history sent to another
-      // provider, which Anthropic Messages and OpenAI Chat can reject. The ACP model's own turns are sanitized by
-      // the `context` hook above, so this does nothing for it.
-      const sanitizeOtherModels = (input: {
-        readonly model: { readonly providerID: string }
-        messages: unknown[]
-      }) =>
-        Effect.sync(() => {
-          if (input.model.providerID !== ACP_PROVIDER_ID) sanitizeForNonAcpModel(input.messages as any[])
-        })
-      yield* ctx.session.hook("compaction", sanitizeOtherModels)
-      yield* ctx.session.hook("generate", sanitizeOtherModels)
-      yield* ctx.session.hook("title", sanitizeOtherModels)
+      // Auxiliary requests bypass the primary context hook.
+      yield* ctx.session.hook("compaction", sanitizeHistory)
+      yield* ctx.session.hook("generate", Effect.fnUntraced(function* (input) {
+        yield* sanitizeHistory(input)
+        if (input.model.providerID !== ACP_PROVIDER_ID) return
+        if (bridge.getState(input.sessionID).codeModeEnabled) yield* applyInstructions(input, false)
+        input.messages = input.messages.filter(message => message.role !== "system")
+        input.system = []
+      }))
+      yield* ctx.session.hook("title", sanitizeHistory)
 
       yield* ctx.session.hook("retry", (input) => Effect.sync(() => {
         if (input.model.providerID === ACP_PROVIDER_ID) input.decision = { retry: false }
@@ -297,7 +320,7 @@ export default Plugin.define({
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: ["session.execution.succeeded", "session.execution.interrupted", "session.execution.failed", "session.deleted", "session.moved"],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
@@ -305,9 +328,12 @@ export default Plugin.define({
               if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
                 return Effect.void
               }
+              // OpenCode delivers a move to both Locations. The destination can already be running.
+              if (evt.type === "session.moved" && evt.data.location?.directory === ctx.location.directory &&
+                evt.data.location.workspaceID === ctx.location.workspaceID) return Effect.void
               return Effect.tryPromise(async () => {
-                if (evt.type === "session.deleted") {
-                  await bridge.deleteSession(sid)
+                if (evt.type === "session.deleted" || evt.type === "session.moved") {
+                  await bridge.deleteSession(sid, evt.type)
                   return
                 }
                 await bridge.executionEnded(
