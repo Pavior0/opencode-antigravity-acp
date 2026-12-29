@@ -484,6 +484,236 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
+  test.each(["resume", "resume with steer", "missing", "edited", "changed tools", "blocked", "partial", "aborted", "aborted restart"])(
+    "reload at a parallel tool boundary: %s",
+    async scenario => {
+      const ctx = makeMockCtx()
+      const request = codeModeRequest([])
+      const prompt: any[] = [{ role: "user", content: [{ type: "text", text: "ORIGINAL_TASK" }] }]
+      const attempts: string[] = []
+      const prompts: string[] = []
+      const pending = Promise.withResolvers<{ stopReason: string }>()
+      const start = () => {
+        const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+          createProc: ({ onUpdate }) => ({
+            restricted: true, isClosed: false, systemPromptAppendMode: "standard",
+            initialize: async () => {}, authenticate: async () => {}, setModel: async () => {}, setMode: async () => {},
+            dispose: async () => {}, notifyCancel: () => {}, cancel: async () => {}, closeSession: async () => {},
+            newSession: async () => {
+              attempts.push("new")
+              return { sessionId: `worker-${attempts.length}` }
+            },
+            resumeSession: async ({ sessionId }: { sessionId: string }) => {
+              attempts.push(`resume ${sessionId}`)
+              if (scenario === "missing") throw Object.assign(new Error("not found"), { acpCode: -32002 })
+              if (scenario === "blocked") throw Object.assign(new Error("quota"), { acpCode: -32002, acpData: { code: 429 } })
+              return {}
+            },
+            prompt: async (sid: string, blocks: { text: string }[]) => {
+              prompts.push(blocks.map(block => block.text).join("\n"))
+              if (prompts.length === 1) return pending.promise
+              onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "finished" } })
+              return { stopReason: "end_turn" }
+            },
+          } as any),
+        })
+        return { bridge, lm: bridge.createLanguageModel("gemini-4-neon") }
+      }
+      const first = start()
+      try {
+        for (const labels of [["EARLIER"], ["FINAL_A", "FINAL_B"]]) {
+          const { stream } = await first.lm.doStream({ ...request, prompt: [...prompt] })
+          const internal = first.bridge as any
+          const session = internal.sessions.get("relay-test")
+          for (const label of labels) {
+            void internal.handleIncomingMcpCall("relay-test", "execute", { code: `RUN_${label}` }, new AbortController().signal)
+          }
+          internal.tryFlushToolCalls(session, session.activeTurn)
+          const calls = (await readAllParts(stream)).filter(part => part.type === "tool-call")
+          expect(calls).toHaveLength(labels.length)
+          const saved = await Effect.runPromise(ctx.storage.get("antigravity-acp:history:relay-test"))
+          expect(saved).toEqual({ pendingTurn: expect.stringMatching(/^[a-f0-9]{64}$/) })
+          prompt.push({
+            role: "assistant",
+            content: calls.map(call => ({ ...call, input: JSON.parse(call.input), providerOptions: call.providerMetadata })),
+          }, {
+            role: "tool",
+            content: calls.map(({ toolCallId, toolName }, i) => ({
+              type: "tool-result", toolCallId, toolName, output: { type: "text", value: `RESULT_${labels[i]}` },
+            })),
+          })
+        }
+      } finally {
+        await first.bridge.disposeAll()
+        pending.resolve({ stopReason: "cancelled" })
+      }
+
+      if (scenario === "edited") prompt[2].content[0].output.value = "EDITED_EARLIER"
+      if (scenario === "partial") prompt.at(-1).content.pop()
+      if (scenario === "aborted restart") {
+        prompt.push({ role: "user", content: [{ type: "text", text: "The server restarted while you were working." }] })
+      } else if (scenario !== "aborted" && scenario !== "resume") {
+        prompt.push({ role: "user", content: [{ type: "text", text: "FOLLOW_UP" }] })
+      }
+      const next = start()
+      try {
+        if (scenario.startsWith("aborted")) next.bridge.captureToolResults("relay-test", [{ role: "tool", content: [{
+          type: "tool-result", id: prompt[4].content[0].toolCallId, name: "execute",
+          result: { type: "error", value: { error: { type: "aborted" } } },
+        }] }])
+        const result = await next.lm.doGenerate({
+          ...request, prompt, ...(scenario === "changed tools" && { toolChoice: { type: "none" as const } }),
+        })
+        if (scenario.startsWith("aborted")) {
+          expect(prompts).toHaveLength(1)
+          expect(attempts).toEqual(["new"])
+          expect(result.finishReason.raw).toBe("tool_cancelled")
+          return
+        }
+        if (scenario === "blocked") {
+          expect(prompts).toHaveLength(1)
+          expect(attempts).toEqual(["new", "resume worker-1"])
+          return
+        }
+        expect(prompts).toHaveLength(2)
+        expect(prompts[1].match(/RESULT_FINAL_A/g)).toHaveLength(1)
+        if (scenario !== "partial") expect(prompts[1].match(/RESULT_FINAL_B/g)).toHaveLength(1)
+        if (scenario !== "resume") expect(prompts[1].match(/FOLLOW_UP/g)).toHaveLength(1)
+        if (scenario.startsWith("resume")) {
+          expect(attempts).toEqual(["new", "resume worker-1"])
+          expect(prompts[1]).not.toMatch(/ORIGINAL_TASK|EARLIER/)
+          prompt.push(
+            { role: "assistant", content: [{ type: "text", text: "finished", providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] },
+            { role: "user", content: [{ type: "text", text: "background result" }] },
+          )
+          await next.lm.doGenerate({ ...request, prompt })
+          expect(prompts[2]).toBe("background result")
+          expect(attempts).toHaveLength(2)
+        } else {
+          expect(attempts).toEqual(scenario === "missing" ? ["new", "resume worker-1", "new"] : ["new", "new"])
+          expect(prompts[1]).toContain("ORIGINAL_TASK")
+          expect(prompts[1]).toContain(scenario === "edited" ? "EDITED_EARLIER" : "RESULT_EARLIER")
+        }
+      } finally {
+        await next.bridge.disposeAll()
+      }
+    },
+  )
+
+  test("keeps buffered text in the completed checkpoint when a delayed tool result starts a second prompt", async () => {
+    const ctx = makeMockCtx()
+    const sent: string[] = []
+    const pending = Promise.withResolvers<{ stopReason: string }>()
+    let sessions = 0
+    const bridge = new SessionBridgeManager(ctx, ".", undefined, {
+      createProc: ({ onUpdate }) => ({
+        restricted: true, isClosed: false, systemPromptAppendMode: "standard", initialize: async () => {}, authenticate: async () => {},
+        newSession: async () => ({ sessionId: `worker-${++sessions}` }),
+        setModel: async () => {}, setMode: async () => {}, closeSession: async () => {}, dispose: async () => {},
+        notifyCancel: () => {}, cancel: async () => {},
+        prompt: async (sid: string, blocks: { text: string }[]) => {
+          sent.push(blocks.map(block => block.text).join("\n"))
+          if (sent.length === 1) return pending.promise
+          onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "AFTER" } })
+          return { stopReason: "end_turn" }
+        },
+      } as any),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const request = codeModeRequest([])
+    const user = (text: string) => ({ role: "user" as const, content: [{ type: "text" as const, text }] })
+    const prompt: any[] = [user("FIRST")]
+    try {
+      const { stream } = await lm.doStream({ ...request, prompt: [...prompt] })
+      const internal = bridge as any
+      const session = internal.sessions.get("relay-test")
+      const connection = new AbortController()
+      const call = internal.handleIncomingMcpCall("relay-test", "execute", {}, connection.signal)
+      internal.tryFlushToolCalls(session, session.activeTurn)
+      const step = (await readAllParts(stream)).find(part => part.type === "tool-call")
+      connection.abort()
+      await call
+      internal.handleAcpUpdate(session, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "BEFORE" } }, "worker-1")
+      pending.resolve({ stopReason: "end_turn" })
+      await waitFor(() => !!session.activeTurn.promptResult)
+      prompt.push({ role: "assistant", content: [{ ...step, input: {}, providerOptions: step.providerMetadata }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: step.toolCallId, toolName: "execute", output: { type: "text", value: "LATE" } }] })
+      const answer = await lm.doGenerate({ ...request, prompt: [...prompt] })
+      expect(answer.content).toEqual([{ type: "text", text: "BEFOREAFTER" }])
+      prompt.push({ role: "assistant", content: [{ ...answer.content[0], providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] },
+        user("BACKGROUND_FINISHED"))
+      await lm.doGenerate({ ...request, prompt })
+      expect(sessions).toBe(1)
+      expect(sent[2]).toBe("BACKGROUND_FINISHED")
+    } finally {
+      pending.resolve({ stopReason: "cancelled" })
+      await bridge.disposeAll()
+    }
+  })
+
+  test("rechecks tool access if it changes while the relay checkpoint is being written", async () => {
+    const pending = Promise.withResolvers<{ stopReason: string }>()
+    const gate = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    const { ctx, bridge, lm, request } = foreground({ restricted: true, prompt: () => pending.promise })
+    const set = ctx.storage.set
+    ctx.storage.set = (key, value) => key.startsWith("antigravity-acp:history:")
+      ? Effect.promise(() => { entered.resolve(); return gate.promise }).pipe(Effect.andThen(set(key, value)))
+      : set(key, value)
+    try {
+      const { stream } = await lm.doStream(request)
+      const internal = bridge as any
+      const session = internal.sessions.get("relay-test")
+      const result = internal.handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal)
+      internal.tryFlushToolCalls(session, session.activeTurn)
+      await entered.promise
+      bridge.updateContextSnapshot("relay-test", { ...executeSnapshot, tools: {} })
+      gate.resolve()
+      expect((await result).isError).toBe(true)
+      pending.resolve({ stopReason: "end_turn" })
+      expect((await readAllParts(stream)).some(p => p.type === "tool-call")).toBe(false)
+    } finally {
+      gate.resolve()
+      pending.resolve({ stopReason: "cancelled" })
+      await bridge.disposeAll()
+    }
+  })
+
+  test("rebuilds a long Code Mode turn within budget, excluding unrelated and internal tool data", async () => {
+    const sent: string[] = []
+    const { bridge, lm, request } = foreground({
+      restricted: true, prompt: async (_id: string, blocks: { text: string }[]) => {
+        sent.push(blocks.map(block => block.text).join(""))
+        return { stopReason: "end_turn" }
+      },
+    })
+    const history = Array.from({ length: 17 }, (_, index) => {
+      const toolCallId = `oc_relay_${index}_step`
+      return [
+        { role: "assistant" as const, content: [
+          { type: "reasoning" as const, text: "PRIVATE_REASONING" },
+          { type: "tool-call" as const, toolName: "execute", toolCallId, input: { index }, providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } },
+        ] },
+        { role: "tool" as const, content: [
+          { type: "tool-result" as const, toolName: "execute", toolCallId, output: {
+            type: "text" as const, value: `BEGIN_${index}\ntools.opencode.session.move\n${"文".repeat(6000)}\nEND_${index}`,
+          } },
+          { type: "tool-result" as const, toolName: "execute", toolCallId: "unknown", output: { type: "text" as const, value: "UNPAIRED" } },
+        ] },
+      ]
+    })
+    try {
+      await lm.doGenerate({ ...request, prompt: [...request.prompt, ...history.flat()] })
+      expect(sent).toHaveLength(1)
+      expect(Buffer.byteLength(sent[0])).toBeLessThanOrEqual(160_000)
+      expect(sent[0].match(/BEGIN_\d+/g)).toHaveLength(17)
+      expect(sent[0].match(/END_\d+/g)).toHaveLength(17)
+      expect(sent[0]).not.toMatch(/UNPAIRED|PRIVATE_REASONING|tools\.opencode|�/)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("reads only structured RPC details when classifying additional quota responses", () => {
     for (const [message, data, seconds] of [
       ["internal", { code: 429, retryDelay: "3600s" }, 3600],

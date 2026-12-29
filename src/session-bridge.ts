@@ -49,10 +49,13 @@ import {
   userBatchStart,
   compactionPrompt,
   promptWithHistory,
+  pendingRelayStart,
+  relayHistoryPrompt,
   extractToolResultsFromPrompt,
   mcpFileContent,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
+  isRestartNotice,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { mapNativeTool } from "./native-tool-map.js"
@@ -143,6 +146,8 @@ interface ActiveTurn {
   readonly dispatchedCallIds: Set<string>
   hostAborted?: boolean
   steer?: (blocks: AcpContentBlock[]) => void
+  saving?: Promise<void>
+  readonly appendKey?: string
   history?: LanguageModelV3Prompt
   reply?: string
   promptSettled: boolean
@@ -171,6 +176,7 @@ interface StartedSession {
   proc: AcpProcess
   acpSessionId: string
   freshSession: boolean
+  resumeFrom?: number
 }
 
 interface BridgeSession {
@@ -192,6 +198,7 @@ interface BridgeSession {
   contextSnapshot?: SessionContextSnapshot
   readonly generatedMcpNames: Map<string, string>
   activeTurn?: ActiveTurn
+  abortedRelayId?: string
   readonly lifecycle: Semaphore.Semaphore
   starting?: Deferred.Deferred<void, unknown>
   cleanup?: Deferred.Deferred<void>
@@ -618,6 +625,13 @@ function acpToolsSignatureFor(s: BridgeSession, appendKey?: string): string {
   return `code:${OPENCODE_MCP_SERVER_NAME}:${snap?.mcpSchemaSignature ?? "__missing__"}${appendKey ? "\0append" : ""}`
 }
 
+function pendingRelayDigest(s: BridgeSession, nativeId: string, appendKey: string | undefined, prompt: LanguageModelV3Prompt) {
+  const history = historyDigest(s.cwd, true, prompt, s.contextSnapshot?.agent)
+  return createHash("sha256").update(JSON.stringify([
+    nativeId, s.mode, appendKey, acpToolsSignatureFor(s, appendKey), history,
+  ])).digest("hex")
+}
+
 async function selectModel(proc: AcpProcess, sessionId: string, target: ReturnType<typeof resolveAcpModelTarget>) {
   let fallback = !proc.setModel
   if (!fallback) {
@@ -832,7 +846,22 @@ export class SessionBridgeManager {
 
   captureToolResults(sessionID: string, messages: SessionContext["messages"]): void {
     const turn = this.sessions.get(sessionID)?.activeTurn
-    if (!turn?.dispatchedCallIds.size) return
+    if (!turn?.dispatchedCallIds.size) {
+      // A reload loses the pending MCP promises. Capture cancellation before the SDK flattens errors to text.
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i]
+        if (message.role === "assistant") break
+        if (message.role !== "tool") continue
+        for (const part of message.content) {
+          if (part.type === "tool-result" && part.id.startsWith("oc_relay_") &&
+              part.result.type === "error" && isToolAbort(part.result.value)) {
+            this.getOrCreateSession(sessionID).abortedRelayId = part.id
+            return
+          }
+        }
+      }
+      return
+    }
     // OpenCode lowers errors to text and groups image attachments after the tool
     // message. At this boundary both still belong to their original call ID.
     for (const message of messages) {
@@ -1286,6 +1315,9 @@ export class SessionBridgeManager {
     const turn = s.activeTurn
     s.activeTurn = undefined
     this.rejectPendingCalls(turn, reason)
+    const invalidate = turn.history && turn.dispatchedCallIds.size && !s.cleanup
+      ? Effect.runPromise(this.ctx.storage.remove(HISTORY_PREFIX + sessionID).pipe(Effect.ignore))
+      : turn.saving
 
     if (!turn.promptSettled && s.proc && !s.proc.isClosed && s.acpSessionId) {
       try {
@@ -1293,6 +1325,7 @@ export class SessionBridgeManager {
       } catch {}
     }
     this.finishControllerWithError(turn, new Error(reason))
+    await invalidate
     this.notifyChanged(sessionID)
   }
 
@@ -1414,6 +1447,7 @@ export class SessionBridgeManager {
       } catch {}
     }
     const snapshot = [...this.sessions.values()]
+    const writes = snapshot.map(s => s.activeTurn?.saving)
     for (const s of snapshot) {
       this.tasks.cancel(s)
       if (s.activeTurn) {
@@ -1452,7 +1486,7 @@ export class SessionBridgeManager {
         )
       }
     }
-    await Promise.allSettled(disposeJobs)
+    await Promise.allSettled([...disposeJobs, ...writes])
     const remaining = [...this.activeProcs]
     await Promise.allSettled(
       remaining.map(async (proc) => {
@@ -1476,10 +1510,25 @@ export class SessionBridgeManager {
     } catch {}
   }
 
+  private readHistory(sessionID: string) {
+    return Effect.runPromise(this.ctx.storage.get(HISTORY_PREFIX + sessionID).pipe(Effect.orElseSucceed(() => undefined)))
+  }
+
+  private async matchPendingRelay(s: BridgeSession, nativeId: string, appendKey: string | undefined, prompt: LanguageModelV3Prompt) {
+    const index = pendingRelayStart(prompt)
+    if (index === undefined) return
+    const saved = await this.readHistory(s.sessionID)
+    if (!saved || typeof saved !== "object" || !("pendingTurn" in saved)) return
+    const digest = pendingRelayDigest(s, nativeId, appendKey, prompt.slice(0, index + 1))
+    if (saved.pendingTurn === digest) return index
+  }
+
   private async matchesHistory(sessionID: string, nativeID: string, cwd: string, codeMode: boolean, prompt?: LanguageModelV3Prompt, agent?: string) {
-    if (!prompt || userBatchStart(prompt) === prompt.length || !prompt.some(m => m.role === "assistant") || hasUnseenNonAcpAssistantHistory(prompt)) return false
-    const saved = await Effect.runPromise(this.ctx.storage.get(HISTORY_PREFIX + sessionID).pipe(Effect.orElseSucceed(() => undefined)))
-    return saved === nativeID + ":" + historyDigest(cwd, codeMode, prompt.slice(0, userBatchStart(prompt)), agent)
+    if (!prompt) return false
+    const start = userBatchStart(prompt)
+    if (start === prompt.length || !prompt.some(m => m.role === "assistant") || hasUnseenNonAcpAssistantHistory(prompt)) return false
+    const saved = await this.readHistory(sessionID)
+    return saved === nativeID + ":" + historyDigest(cwd, codeMode, prompt.slice(0, start), agent)
   }
 
   private async forkHistory(proc: AcpProcess, source: string | undefined, setup: AcpSessionSetup, codeMode: boolean, prompt?: LanguageModelV3Prompt, agent?: string) {
@@ -1659,6 +1708,7 @@ export class SessionBridgeManager {
       }
     }
 
+    let resumeFrom: number | undefined
     let freshSession = false
     let parentID: string | undefined
     try {
@@ -1721,9 +1771,12 @@ export class SessionBridgeManager {
       throwIfStale()
       let res: any
       let resumedSessionId: string | undefined
+      if (storedId && codeModeEnabled && proc.restricted && opts?.prompt && !opts.skipFork) {
+        resumeFrom = await this.matchPendingRelay(s, storedId, appendKey, opts.prompt)
+      }
       if (storedId && Boolean(previousKey) === Boolean(appendKey) &&
         (proc.supportsFork || proc.restricted
-          ? await this.matchesHistory(s.sessionID, storedId, s.cwd, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent)
+          ? resumeFrom !== undefined || await this.matchesHistory(s.sessionID, storedId, s.cwd, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent)
           : codeModeEnabled || (typeof stored === "object" && stored.scope === historyDigest(s.cwd, false, [])))) {
         throwIfStale()
         try {
@@ -1746,6 +1799,7 @@ export class SessionBridgeManager {
       throwIfStale()
       let inherited = false
       if (!resumedSessionId) {
+        resumeFrom = undefined
         const setup = { cwd: s.cwd, mcpServers, systemPromptAppend: initialGuidance(guidance) }
         const fork = !storedId && parentID && !opts?.skipFork ? await this.forkHistory(proc, parentID, setup, codeModeEnabled, opts?.prompt, s.contextSnapshot?.agent) : undefined
         inherited = !!fork
@@ -1817,7 +1871,7 @@ export class SessionBridgeManager {
       throw new PluginDisposedError()
     }
     this.notifyChanged(s.sessionID)
-    return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession }
+    return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession, resumeFrom }
   }
 
   private handleProcExit(
@@ -2101,8 +2155,8 @@ export class SessionBridgeManager {
     this.tasks.schedule(turn, Effect.delay(Effect.sync(() => this.tryFlushToolCalls(s, turn)), "60 millis"))
   }
 
-  private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
-    if (!turn.controller) return
+  private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn, saved?: readonly PendingMcpCall[]): void {
+    if (!turn.controller || turn.saving) return
     const queued = [...turn.pendingMcpCalls.values()].filter(
       (c) => !c.emittedToOpenCode && (!turn.promptSettled || c.userQuestion),
     )
@@ -2133,6 +2187,34 @@ export class SessionBridgeManager {
     // identifiable native call may still ask the user, so it is not dropped.
     this.releaseBackgroundCommands(s, turn)
     if (turn.activeNativeTools.size > 0 && !bypass) return
+    const savedBatch = saved?.length === unsent.length && saved.every((call, i) => call === unsent[i])
+    if (!savedBatch && turn.history && s.proc?.restricted && s.codeModeEnabled && s.acpSessionId &&
+        !turn.promptSettled && unsent.every(call => !call.userQuestion)) {
+      const expected: LanguageModelV3Prompt[number] = {
+        role: "assistant",
+        content: [
+          ...(turn.reply ? [{ type: "text" as const, text: turn.reply }] : []),
+          ...unsent.map(call => ({
+            type: "tool-call" as const,
+            toolName: call.openCodeToolName,
+            toolCallId: call.toolCallId,
+            input: call.args ?? {},
+          })),
+        ],
+      }
+      const pendingTurn = pendingRelayDigest(s, s.acpSessionId, turn.appendKey, [...turn.history, expected])
+      // A permission change, cancellation or parallel sibling can arrive during the write.
+      turn.saving = Effect.runPromise(this.ctx.storage.set(HISTORY_PREFIX + s.sessionID, { pendingTurn }).pipe(Effect.ignore))
+      void turn.saving.then(() => {
+        turn.saving = undefined
+        if (this.disposed || s.activeTurn !== turn) return
+        this.tryFlushToolCalls(s, turn, unsent)
+      }).catch(error => {
+        if (!this.disposed && s.activeTurn === turn) this.failTurn(s, turn, error)
+      })
+      return
+    }
+
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
     for (const call of unsent) {
@@ -2203,6 +2285,8 @@ export class SessionBridgeManager {
       }
       turn.emittedUsage = emitted
     }
+    // Text arriving while OpenCode runs the tools is buffered for the next assistant message.
+    turn.reply = ""
     turn.stepUsage = undefined
     turn.stepPending = false
     turn.contextTokens = undefined
@@ -2857,6 +2941,16 @@ export class SessionBridgeManager {
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
+        if (!existingTurn && s.abortedRelayId) {
+          const last = options.prompt.findLast(message => message.role === "assistant")
+          if (last?.role === "assistant" && last.content.some(part => part.type === "tool-call" && part.toolCallId === s.abortedRelayId)) {
+            const trailing = options.prompt.slice(userBatchStart(options.prompt))
+            if (!trailing.length || isRestartNotice(trailing)) {
+              return { stream: bridge.createImmediateTextStream("Tool execution cancelled.", "tool_cancelled") }
+            }
+          }
+          s.abortedRelayId = undefined
+        }
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
           const matchedResults = extractToolResultsFromPrompt(
             options.prompt,
@@ -2872,15 +2966,19 @@ export class SessionBridgeManager {
           } else if (matchedResults.size) {
             const updates = options.prompt.slice(userBatchStart(options.prompt))
             const deferred = [...matchedResults.keys()].some(id => existingTurn.pendingMcpCalls.get(id)?.deferred)
-            if ((updates.length || deferred) && !existingTurn.promptError) {
+            const consume = s.proc?.restricted && !!existingTurn.history
+            if ((updates.length || deferred || consume) && !existingTurn.promptError) {
               try {
-                await bridge.loadPersistedCooldown()
+                if (updates.length || deferred) await bridge.loadPersistedCooldown()
+                // Once MCP receives a result the suspended checkpoint must never be replayed again.
+                if (consume) await Effect.runPromise(bridge.ctx.storage.remove(HISTORY_PREFIX + sessionID))
                 options.abortSignal?.throwIfAborted()
               } catch (error) {
                 if (s.activeTurn === existingTurn) await bridge.handleInterrupt(sessionID)
                 throw error
               }
-              if (s.activeTurn !== existingTurn) {
+              if (s.activeTurn !== existingTurn || bridge.disposed ||
+                  ![...matchedResults.keys()].some(id => existingTurn.dispatchedCallIds.has(id))) {
                 return { stream: bridge.createImmediateTextStream("Tool continuation cancelled.", "tool_cancelled") }
               }
               const blocked = bridge.cooldownResponse(modelID)
@@ -2890,7 +2988,6 @@ export class SessionBridgeManager {
               }
             }
             if (existingTurn.history) existingTurn.history = options.prompt
-            existingTurn.reply = ""
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
               while (existingTurn.bufferedParts.length > 0) {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
@@ -3040,7 +3137,7 @@ export class SessionBridgeManager {
             if (failed) return failed
             throw err
           }
-          let { proc, acpSessionId, freshSession } = ensured
+          let { proc, acpSessionId, freshSession, resumeFrom } = ensured
           if (freshSession) s.pendingFreshHandoff = true
           let ensuredGeneration = s.startGeneration
 
@@ -3072,6 +3169,7 @@ export class SessionBridgeManager {
               if (failed) return failed
               throw err
             }
+            resumeFrom = retry.resumeFrom
             proc = retry.proc
             acpSessionId = retry.acpSessionId
             freshSession = freshSession || retry.freshSession
@@ -3115,12 +3213,20 @@ export class SessionBridgeManager {
             (pendingPreamble ? Buffer.byteLength(pendingPreamble, "utf8") : 0)
 
           const replayCheckpoint = typeof checkpoint === "string" && (applyCheckpoint || hadFreshStart)
-          const promptBlocks = replayCheckpoint
+          const recovered = s.codeModeEnabled && !replayCheckpoint && (resumeFrom !== undefined || useTextHandoff)
+            ? relayHistoryPrompt(options.prompt, prefixBytes, resumeFrom)
+            : undefined
+          const promptBlocks = recovered ?? (replayCheckpoint
             ? promptWithHistory(options.prompt, prefixBytes)
             : useTextHandoff
-              ? buildTextOnlyHandoffPromptBlocks(options.prompt, { recoverRelay: s.codeModeEnabled })
-              : buildThinAcpPromptBlocks(options.prompt)
+              ? buildTextOnlyHandoffPromptBlocks(options.prompt)
+              : buildThinAcpPromptBlocks(options.prompt))
 
+          if (recovered) {
+            s.recovery = resumeFrom !== undefined
+              ? "Resumed the saved agy conversation at a tool result."
+              : "Rebuilt the agy conversation from OpenCode messages and tool results."
+          }
           if (updatesText) promptBlocks.unshift({ type: "text", text: updatesText })
           if (guidanceText) promptBlocks.unshift({ type: "text", text: guidanceText })
 
@@ -3137,6 +3243,7 @@ export class SessionBridgeManager {
           const agent = s.contextSnapshot?.agent
           const turn: ActiveTurn = {
             startedAt: Date.now(),
+            appendKey: currentKey,
             history: proc.supportsFork || proc.restricted ? options.prompt : undefined,
             bufferedParts: [],
             partSeq: 0,
