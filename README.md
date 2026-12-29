@@ -48,6 +48,7 @@ This plugin follows the same official-harness architecture used by tools like **
 
 ## Features
 
+- **Session titles:** OpenCode selects the title model and owns renames. Set `agents.title.model` or `small_model` in OpenCode to choose the model. If OpenCode routes a title request to Antigravity, it uses a fresh, tool-free auxiliary session and can consume agy quota.
 - **Session history:** The bridge resumes matching conversations and can fork the current tip with a separate MCP connection. Older Pure ACP sessions without fork support must match the directory and profile.
 - **Code Mode recovery:** Before dispatching relay tools, the bridge saves a digest of the visible history and pending calls. After reload, it resumes the native session only when the history, execution environment and full result batch match. It sends the latest batch and any new user messages. If the session is missing or incompatible, it rebuilds from visible messages and matching relay results within a 160,000-byte text budget, shortening older outputs first. Previous tool calls are context only. Cross-provider handoffs remain text-only.
 - **Steering:** When OpenCode delivers new instructions with tool results, the bridge sends them to the same running agy session and waits for the additional response. OpenCode controls delivery at step boundaries. agy may output its initial answer before the steered answer.

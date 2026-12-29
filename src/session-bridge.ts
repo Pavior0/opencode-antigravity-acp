@@ -192,9 +192,6 @@ interface BridgeSession {
   proc?: AcpProcess
   lastModelId?: string
   lastError: string | null
-  lastTitleSent?: string
-  /** A title lookup/update is running: later suggestions are dropped so they cannot race it. */
-  titleUpdating?: boolean
   contextSnapshot?: SessionContextSnapshot
   readonly generatedMcpNames: Map<string, string>
   activeTurn?: ActiveTurn
@@ -259,14 +256,6 @@ const STORAGE_KEY_PREFIX = "antigravity-acp:session:"
 const PREAMBLE_STORAGE_KEY_PREFIX = "antigravity-acp:preamble:"
 const COOLDOWN_STORAGE_KEY = "antigravity-acp:cooldown"
 const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
-// OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>".
-const DEFAULT_SESSION_TITLE_RE =
-  /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
-
-function isDefaultSessionTitle(title: unknown): boolean {
-  return title === undefined || (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
-}
-
 // `session/resume` may fall back to `session/new` only when the stored session itself is the problem: unknown
 // session (-32002) or unsupported method (-32601) per the ACP error codes, or the -32603 "Failed to read session"
 // that `agy acp` 1.5.25 answers for a stored session it cannot read. Auth (-32000), quota, timeouts, process exits
@@ -1286,8 +1275,6 @@ export class SessionBridgeManager {
         }
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
-        s.lastTitleSent = undefined
-        s.titleUpdating = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
@@ -2411,38 +2398,6 @@ export class SessionBridgeManager {
   private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate, sessionId?: string): void {
     if (s.acpSessionId && sessionId && sessionId !== s.acpSessionId) return
     const kind = update.sessionUpdate
-    if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
-      const title = update.title.trim()
-      if (s.lastTitleSent !== title && !s.titleUpdating) {
-        // Only replace OpenCode's placeholder title, never one the user set, and remember the
-        // suggestion only once the update succeeded so a failed update can be retried.
-        s.titleUpdating = true
-        this.tasks.notify(
-          Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
-            Effect.flatMap((info) => {
-              if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) {
-                return Effect.void
-              }
-              return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
-                Effect.tap(() =>
-                  Effect.sync(() => {
-                    s.lastTitleSent = title
-                  }),
-                ),
-              )
-            }),
-            Effect.catchCause(() => Effect.void),
-            Effect.ensuring(
-              Effect.sync(() => {
-                s.titleUpdating = false
-              }),
-            ),
-          ),
-        )
-      }
-      return
-    }
-
     const background = s.backgroundCommands
     if ((kind === "tool_call_update" || kind === "tool_call") && background &&
         background.sessionId === sessionId && update.toolCallId && background.calls.has(update.toolCallId)) {
