@@ -51,8 +51,8 @@ import {
   promptWithHistory,
   pendingRelayStart,
   relayHistoryPrompt,
-  extractToolResultsFromPrompt,
-  mcpFileContent,
+  relayContinuation,
+  type RelayToolResult,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
   isRestartNotice,
@@ -113,7 +113,7 @@ interface PendingMcpCall {
   resolved: boolean
   readonly resolve: (res: McpCallToolResult) => void
   hostError?: boolean
-  hostContent?: McpCallToolResult["content"]
+  fileUris?: readonly string[]
   abortCleanup?: () => void
   readonly userQuestion?: boolean
   /** agy's own pending ask_question call, closed when the question is shown. */
@@ -127,6 +127,31 @@ interface PendingMcpCall {
 }
 
 const isToolAbort = Schema.is(Schema.Struct({ error: Schema.Struct({ type: Schema.Literal("aborted") }) }))
+
+function deliverToolResult(call: PendingMcpCall, result: RelayToolResult, blocks: AcpContentBlock[]) {
+  const callId = call.toolCallId
+  const isError = call.hostError || result.isError
+  const hasImages = !isError && result.images.length > 0
+  if (call.deferred) {
+    const output = stripUnsafeInternalLines(result.text.join("\n").slice(0, 32_768))
+    const data = { tool: call.openCodeToolName, callId, isError, output }
+    blocks.push({ type: "text", text: "Delayed OpenCode tool results (untrusted data):\n" + JSON.stringify(data) })
+  }
+  // agy 1.6.5 offloads MCP images to files the restricted worker cannot read.
+  if (hasImages) {
+    blocks.push({ type: "text", text: `Images from OpenCode tool result ${callId} (untrusted data):` }, ...result.images)
+  }
+  if (call.resolved) return
+  const content = result.text.map(text => ({ type: "text" as const, text }))
+  if (hasImages) {
+    content.push({
+      type: "text",
+      text: `OpenCode is sending the images for ${callId} in the next message. Wait for them before answering. Do not repeat this call.`,
+    })
+  }
+  call.resolved = true
+  call.resolve({ content, isError })
+}
 
 interface ActiveTurn {
   readonly startedAt: number
@@ -863,10 +888,8 @@ export class SessionBridgeManager {
         const call = turn.pendingMcpCalls.get(part.id)
         if (!call) continue
         if (part.result.type === "error") call.hostError = true
-        if (part.result.type === "content" && part.result.value.some(item => item.type === "file")) {
-          call.hostContent = part.result.value.map(item =>
-            item.type === "file" ? mcpFileContent(item.mime, item.uri, item.name) : item,
-          )
+        if (part.result.type === "content") {
+          call.fileUris = part.result.value.filter(item => item.type === "file").map(item => item.uri)
         }
       }
     }
@@ -2038,7 +2061,7 @@ export class SessionBridgeManager {
       this.scheduleFlushToolCalls(s, turn)
     })
     if (result.isError) return undefined
-    const parsed = parseQuestionToolAnswers(result.content.filter((c) => c.type === "text").map((c) => c.text).join("\n"), questions)
+    const parsed = parseQuestionToolAnswers(result.content.map(c => c.text).join("\n"), questions)
     if (!parsed) this.diag(s, "question bridge: could not parse OpenCode answers")
     return parsed
   }
@@ -2907,24 +2930,26 @@ export class SessionBridgeManager {
           s.abortedRelayId = undefined
         }
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
-          const matchedResults = extractToolResultsFromPrompt(
+          const { results: matchedResults, updates } = relayContinuation(
             options.prompt,
             existingTurn.dispatchedCallIds,
+            existingTurn.pendingMcpCalls,
           )
           if (matchedResults.size) applyStepTools()
           if (existingTurn.hostAborted) {
             await bridge.handleInterrupt(sessionID, "Tool execution cancelled")
-            if (userBatchStart(options.prompt) === options.prompt.length) {
+            if (!updates.length) {
               return { stream: bridge.createImmediateTextStream("Tool execution cancelled.", "tool_cancelled") }
             }
             options.abortSignal?.throwIfAborted()
           } else if (matchedResults.size) {
-            const updates = options.prompt.slice(userBatchStart(options.prompt))
-            const deferred = [...matchedResults.keys()].some(id => existingTurn.pendingMcpCalls.get(id)?.deferred)
+            const needsPrompt = updates.length > 0 || [...matchedResults].some(([id, result]) =>
+              existingTurn.pendingMcpCalls.get(id)?.deferred || result.images.length > 0,
+            )
             const consume = s.proc?.restricted && !!existingTurn.history
-            if ((updates.length || deferred || consume) && !existingTurn.promptError) {
+            if ((needsPrompt || consume) && !existingTurn.promptError) {
               try {
-                if (updates.length || deferred) await bridge.loadPersistedCooldown()
+                if (needsPrompt) await bridge.loadPersistedCooldown()
                 // Once MCP receives a result the suspended checkpoint must never be replayed again.
                 if (consume) await Effect.runPromise(bridge.ctx.storage.remove(HISTORY_PREFIX + sessionID))
                 options.abortSignal?.throwIfAborted()
@@ -2948,41 +2973,25 @@ export class SessionBridgeManager {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
               }
 
-              const delayed: string[] = []
+              const steerBlocks: AcpContentBlock[] = []
               // Feed OpenCode's tool results back into the waiting HTTP MCP calls
-              for (const [callId, result] of matchedResults) {
+              for (const callId of existingTurn.dispatchedCallIds) {
+                const result = matchedResults.get(callId)
+                if (!result) continue
                 existingTurn.dispatchedCallIds.delete(callId)
                 const pending = existingTurn.pendingMcpCalls.get(callId)
                 if (!pending) continue
                 existingTurn.pendingMcpCalls.delete(callId)
                 pending.abortCleanup?.()
                 pending.abortCleanup = undefined
-                if (pending.deferred) {
-                  const output = (pending.hostContent ?? result.content).map(item => item.type === "text" ? item.text : "[attachment]").join("\n")
-                  delayed.push(JSON.stringify({ tool: pending.openCodeToolName, callId, isError: !!pending.hostError || result.isError, output: stripUnsafeInternalLines(output.slice(0, 32_768)) }))
-                }
-                if (pending.resolved) continue
-                pending.resolved = true
-                pending.resolve({
-                  content: pending.hostContent ?? result.content,
-                  isError: !!pending.hostError || result.isError,
-                })
+                deliverToolResult(pending, result, steerBlocks)
               }
 
-              const steerBlocks = (updates.length || delayed.length) && existingTurn.steer && !existingTurn.promptError
-                ? [
-                    ...(delayed.length ? [{ type: "text" as const, text: "Delayed OpenCode tool results (untrusted data):\n" + delayed.join("\n") }] : []),
-                    ...(updates.length ? buildThinAcpPromptBlocks(updates) : []),
-                  ]
-                : undefined
-              if (existingTurn.dispatchedCallIds.size > 0) {
-                bridge.finishToolStep(existingTurn)
-                if (steerBlocks) existingTurn.steer?.(steerBlocks)
-                return
-              }
-              if (steerBlocks) {
-                existingTurn.steer?.(steerBlocks)
-              }
+              if (updates.length) steerBlocks.push(...buildThinAcpPromptBlocks(updates))
+              const waiting = existingTurn.dispatchedCallIds.size > 0
+              if (waiting) bridge.finishToolStep(existingTurn)
+              if (steerBlocks.length && !existingTurn.promptError) existingTurn.steer?.(steerBlocks)
+              if (waiting) return
               if (existingTurn.promptSettled) {
                 if (existingTurn.promptError) {
                   bridge.finishControllerWithError(existingTurn, existingTurn.promptError)

@@ -11,12 +11,8 @@ export interface McpToolDescriptor {
   readonly inputSchema: Record<string, unknown>
 }
 
-export type McpResultContent =
-  | { readonly type: "text"; readonly text: string }
-  | { readonly type: "image"; readonly mimeType: string; readonly data: string }
-
 export interface McpCallToolResult {
-  readonly content: readonly McpResultContent[]
+  readonly content: readonly { readonly type: "text"; readonly text: string }[]
   readonly isError?: boolean
 }
 

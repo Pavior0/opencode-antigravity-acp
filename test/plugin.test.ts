@@ -19,6 +19,7 @@ import {
   resolveAcpModelTarget,
   resolveAgyBinary,
   type AcpDiscoveredModel,
+  type AcpContentBlock,
   type AcpSessionUpdate,
 } from "../src/acp-client.js"
 import {
@@ -29,6 +30,7 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   compactionPrompt,
+  relayContinuation,
   readCodeModeGuidance,
   readCatalogUpdates,
   hasNonAcpAssistantHistory,
@@ -492,6 +494,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       const prompt: any[] = [{ role: "user", content: [{ type: "text", text: "ORIGINAL_TASK" }] }]
       const attempts: string[] = []
       const prompts: string[] = []
+      const attachments: AcpContentBlock[][] = []
       const pending = Promise.withResolvers<{ stopReason: string }>()
       const start = () => {
         const bridge = new SessionBridgeManager(ctx, ".", undefined, {
@@ -509,8 +512,9 @@ describe("SessionBridgeManager native ACP tool results", () => {
               if (scenario === "blocked") throw Object.assign(new Error("quota"), { acpCode: -32002, acpData: { code: 429 } })
               return {}
             },
-            prompt: async (sid: string, blocks: { text: string }[]) => {
-              prompts.push(blocks.map(block => block.text).join("\n"))
+            prompt: async (sid: string, blocks: AcpContentBlock[]) => {
+              attachments.push(blocks.filter(block => block.type === "image"))
+              prompts.push(blocks.map(block => block.type === "text" ? block.text : "").join("\n"))
               if (prompts.length === 1) return pending.promise
               onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "finished" } })
               return { stopReason: "end_turn" }
@@ -550,6 +554,11 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
       if (scenario === "edited") prompt[2].content[0].output.value = "EDITED_EARLIER"
       if (scenario === "partial") prompt.at(-1).content.pop()
+      const data = "/9j/" + "A".repeat(36)
+      prompt.push({ role: "user", content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/jpeg", data },
+      ] })
       if (scenario === "aborted restart") {
         prompt.push({ role: "user", content: [{ type: "text", text: "The server restarted while you were working." }] })
       } else if (scenario !== "aborted" && scenario !== "resume") {
@@ -576,6 +585,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
           return
         }
         expect(prompts).toHaveLength(2)
+        expect(attachments[1]).toEqual(scenario.startsWith("resume") ? [{ type: "image", mimeType: "image/jpeg", data }] : [])
         expect(prompts[1].match(/RESULT_FINAL_A/g)).toHaveLength(1)
         if (scenario !== "partial") expect(prompts[1].match(/RESULT_FINAL_B/g)).toHaveLength(1)
         if (scenario !== "resume") expect(prompts[1].match(/FOLLOW_UP/g)).toHaveLength(1)
@@ -588,6 +598,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
           )
           await next.lm.doGenerate({ ...request, prompt })
           expect(prompts[2]).toBe("background result")
+          expect(attachments[2]).toEqual([])
           expect(attempts).toHaveLength(2)
         } else {
           expect(attempts).toEqual(scenario === "missing" ? ["new", "resume worker-1", "new"] : ["new", "new"])
@@ -600,9 +611,64 @@ describe("SessionBridgeManager native ACP tool results", () => {
     },
   )
 
+  test("delivers parallel tool images once in the same ACP prompt as steering, respecting host media limits", async () => {
+    const prompts: AcpContentBlock[][] = []
+    const done = Promise.withResolvers<{ stopReason: string }>()
+    const { bridge, lm, request } = foreground({
+      restricted: true,
+      prompt: (_id: string, blocks: AcpContentBlock[]) => { prompts.push(blocks); return done.promise },
+    })
+    try {
+      const first = await lm.doStream(request)
+      const internal = bridge as any
+      const session = internal.sessions.get("relay-test")
+      const replies = [1, 2].map(i => internal.handleIncomingMcpCall("relay-test", "execute", { i }, new AbortController().signal))
+      internal.tryFlushToolCalls(session, session.activeTurn)
+      const calls = (await readAllParts(first.stream)).filter(p => p.type === "tool-call")
+      const data = ["/9j/" + "A".repeat(36), "/9j/" + "B".repeat(36)]
+      const removed = "/9j/" + "C".repeat(36)
+      bridge.captureToolResults("relay-test", calls.map(({ toolCallId }, i) => ({
+        role: "tool", content: [{ type: "tool-result", id: toolCallId, name: "execute", result: {
+          type: "content", value: [...(i ? [] : [removed]), data[i]].map(bytes => ({
+            type: "file", mime: "image/jpeg", uri: `data:image/jpeg;base64,${bytes}`,
+          })),
+        } }],
+      })))
+      const next = await lm.doStream({ ...request, prompt: [
+        ...request.prompt,
+        ...calls.map(({ toolCallId }, i) => ({ role: "tool" as const, content: [{
+          type: "tool-result" as const, toolCallId, toolName: "execute", output: { type: "text" as const, value: `result ${i}` },
+        }] })),
+        { role: "user", content: [
+          { type: "text", text: "Attached media from tool result:" },
+          ...data.map(bytes => ({ type: "file" as const, mediaType: "image/jpeg", data: bytes })),
+        ] },
+        { role: "user", content: [{ type: "text", text: "compare them" }] },
+      ] })
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toHaveLength(5)
+      expect(prompts[1].at(-1)).toEqual({ type: "text", text: "compare them" })
+      for (const [i, reply] of (await Promise.all(replies)).entries()) {
+        const id = calls[i].toolCallId
+        expect(reply.content).toEqual([
+          { type: "text", text: `result ${i}` },
+          { type: "text", text: expect.stringContaining(id) },
+        ])
+        expect(prompts[1][2 * i]).toEqual({ type: "text", text: expect.stringContaining(id) })
+        expect(prompts[1][2 * i + 1]).toEqual({ type: "image", mimeType: "image/jpeg", data: data[i] })
+      }
+      done.resolve({ stopReason: "end_turn" })
+      expect((await readAllParts(next.stream)).filter(p => p.type === "finish")).toHaveLength(1)
+    } finally {
+      done.resolve({ stopReason: "cancelled" })
+      await bridge.disposeAll()
+    }
+  })
+
   test("keeps buffered text in the completed checkpoint when a delayed tool result starts a second prompt", async () => {
     const ctx = makeMockCtx()
     const sent: string[] = []
+    const images: AcpContentBlock[] = []
     const pending = Promise.withResolvers<{ stopReason: string }>()
     let sessions = 0
     const bridge = new SessionBridgeManager(ctx, ".", undefined, {
@@ -611,8 +677,9 @@ describe("SessionBridgeManager native ACP tool results", () => {
         newSession: async () => ({ sessionId: `worker-${++sessions}` }),
         setModel: async () => {}, setMode: async () => {}, closeSession: async () => {}, dispose: async () => {},
         notifyCancel: () => {}, cancel: async () => {},
-        prompt: async (sid: string, blocks: { text: string }[]) => {
-          sent.push(blocks.map(block => block.text).join("\n"))
+        prompt: async (sid: string, blocks: AcpContentBlock[]) => {
+          images.push(...blocks.filter(block => block.type === "image"))
+          sent.push(blocks.map(block => block.type === "text" ? block.text : "").join("\n"))
           if (sent.length === 1) return pending.promise
           onUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "AFTER" } })
           return { stopReason: "end_turn" }
@@ -638,7 +705,14 @@ describe("SessionBridgeManager native ACP tool results", () => {
       await waitFor(() => !!session.activeTurn.promptResult)
       prompt.push({ role: "assistant", content: [{ ...step, input: {}, providerOptions: step.providerMetadata }] },
         { role: "tool", content: [{ type: "tool-result", toolCallId: step.toolCallId, toolName: "execute", output: { type: "text", value: "LATE" } }] })
+      const data = "/9j/" + "A".repeat(36)
+      prompt.push({ role: "user", content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/jpeg", data },
+      ] })
       const answer = await lm.doGenerate({ ...request, prompt: [...prompt] })
+      expect(sent[1]).toContain("LATE")
+      expect(images).toEqual([{ type: "image", mimeType: "image/jpeg", data }])
       expect(answer.content).toEqual([{ type: "text", text: "BEFOREAFTER" }])
       prompt.push({ role: "assistant", content: [{ ...answer.content[0], providerOptions: { [ACP_PROVIDER_ID]: { acp: true } } }] },
         user("BACKGROUND_FINISHED"))
@@ -1036,18 +1110,20 @@ describe("SessionBridgeManager native ACP tool results", () => {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const clock = yield* TestClock.make()
       const pending = Promise.withResolvers<{ stopReason: string }>()
+      const prompts: AcpContentBlock[][] = []
       const bridge = new SessionBridgeManager(makeMockCtx(), ".", undefined, {
         clock,
         createProc: () => ({
           isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
           newSession: async () => ({ sessionId: "native" }), setModel: async () => {},
           setMode: async () => {}, dispose: async () => {}, notifyCancel: () => {},
-          prompt: () => pending.promise,
+          prompt: (_id: string, blocks: AcpContentBlock[]) => { prompts.push(blocks); return pending.promise },
         } as any),
       })
       try {
         bridge.updateContextSnapshot("relay-test", executeSnapshot)
-        const request = bridge.createLanguageModel("gemini-helium").doStream({
+        const lm = bridge.createLanguageModel("gemini-helium")
+        const request = lm.doStream({
           ...codeModeRequest([]), prompt: [{ role: "user", content: [{ type: "text", text: "start" }] }],
         })
         const { stream } = yield* Effect.promise(() => request)
@@ -1067,6 +1143,19 @@ describe("SessionBridgeManager native ACP tool results", () => {
         yield* Effect.promise(() => Promise.all([first, queued]))
         expect(replies[1].isError).toBe(true)
         expect(replies[1].content[0].text).toContain("did not dispatch")
+        const toolCallId = parts.find(p => p.type === "tool-call").toolCallId
+        const data = "/9j/" + "A".repeat(36)
+        const next = yield* Effect.promise(() => lm.doStream({ ...codeModeRequest([]), prompt: [{
+          role: "tool", content: [{
+            type: "tool-result", toolCallId, toolName: "execute",
+            output: { type: "content", value: [{ type: "image-data", mediaType: "image/jpeg", data }] },
+          }],
+        }] }))
+        expect(prompts).toHaveLength(2)
+        expect(prompts[1].filter(block => block.type === "image")).toEqual([{ type: "image", mimeType: "image/jpeg", data }])
+        pending.resolve({ stopReason: "end_turn" })
+        yield* Effect.promise(() => readAllParts(next.stream))
+        expect(replies).toHaveLength(2)
       } finally {
         pending.resolve({ stopReason: "end_turn" })
         yield* Effect.promise(() => bridge.disposeAll())
@@ -1074,7 +1163,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     })))
   })
 
-  test.each(["aborted", "failed", "ok", "upstream-error", "exit", "revoked", "disconnected", "disconnected-cooldown", "disconnected-aborted", "rejected-aborted"])("rechecks tool choice and propagates %s on continuation", async status => {
+  test.each(["aborted", "failed", "ok", "upstream-error", "exit", "revoked", "disconnected", "disconnected-cooldown", "image-cooldown", "disconnected-aborted", "rejected-aborted"])("rechecks tool choice and propagates %s on continuation", async status => {
     const pending = Promise.withResolvers<{ stopReason: string }>()
     let cancels = 0
     const prompts: unknown[] = []
@@ -1105,8 +1194,9 @@ describe("SessionBridgeManager native ACP tool results", () => {
         pending.resolve({ stopReason: "cancelled" })
       }
       const aborted = status.endsWith("aborted")
+      const cooldown = status.endsWith("cooldown")
       if (status.startsWith("disconnected")) connection.abort()
-      if (status === "disconnected-cooldown") {
+      if (cooldown) {
         await Effect.runPromise(ctx.storage.set("antigravity-acp:cooldown:gemini", { until: Date.now() + 60_000 }))
       }
       if (status === "upstream-error" || status === "rejected-aborted") {
@@ -1116,9 +1206,15 @@ describe("SessionBridgeManager native ACP tool results", () => {
       if (aborted || status === "failed") bridge.captureToolResults("relay-test", [{ role: "tool", content: [{
         type: "tool-result", id, name: "execute", result: { type: "error", value: { error: { type: aborted ? "aborted" : status } } },
       }] }])
+      const withImage = aborted || cooldown || status === "failed" || status === "upstream-error"
       const next = await lm.doStream({ ...request, toolChoice: { type: "none" }, prompt: [{
         role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "execute", output: { type: "text", value: status } }],
-      }] })
+      }, ...(withImage ? [{
+        role: "user" as const, content: [
+          { type: "text" as const, text: "Attached media from tool result:" },
+          { type: "file" as const, mediaType: "image/jpeg", data: "/9j/" + "A".repeat(36) },
+        ],
+      }] : [])] })
       if (status === "revoked") {
         const rawInput = { ServerName: "opencode", ToolName: "execute" }
         ;(bridge as any).handleAcpUpdate(session, {
@@ -1131,7 +1227,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
         expect(decision.optionId).toBe("no")
       }
       expect(!!(await result).isError).toBe(status !== "ok" && status !== "revoked")
-      expect(cancels).toBe((aborted && status !== "rejected-aborted") || status === "disconnected-cooldown" ? 1 : 0)
+      expect(cancels).toBe((aborted && status !== "rejected-aborted") || cooldown ? 1 : 0)
       expect(session.contextSnapshot.mcpDescriptors).toEqual([])
       expect((await call()).isError).toBe(true)
       if (session.activeTurn) (bridge as any).tryFlushToolCalls(session, session.activeTurn)
@@ -1142,7 +1238,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       if (status === "upstream-error") expect(parts.at(-1)?.error.statusCode).toBe(400)
       if (status === "exit") expect(parts.at(-1)?.error?.message).toContain("exited")
       if (aborted) expect(parts.at(-1)?.finishReason?.raw).toBe("tool_cancelled")
-      if (status === "disconnected-cooldown") expect(parts.at(-1)?.finishReason?.raw).toBe("circuit_open")
+      if (cooldown) expect(parts.at(-1)?.finishReason?.raw).toBe("circuit_open")
       expect(prompts).toHaveLength(status === "disconnected" ? 2 : 1)
       if (status === "disconnected") {
         expect(JSON.stringify(prompts[1])).toContain(id)
@@ -2060,6 +2156,30 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(historyDigest(".", true, interleaved)).toBe(historyDigest(".", true, prompt))
     expect(buildThinAcpPromptBlocks([media])[0].text).toBe(label)
     expect(buildThinAcpPromptBlocks([tool, { ...media, content: [...media.content, ...user("keep").content] }]).at(-1)?.text).toBe("keep")
+  })
+
+  test("recovers a single lowered tool image without a hook, preserving inline images and excluding other files", () => {
+    const inline = "A".repeat(40)
+    const data = new Uint8Array([1, 2, 3])
+    const upload = { role: "user" as const, content: [{ type: "file" as const, mediaType: "image/png", data: "B".repeat(40) }] }
+    const { results, updates } = relayContinuation([
+      { role: "tool", content: [{
+        type: "tool-result", toolCallId: "one", toolName: "read",
+        output: { type: "content", value: [{ type: "image-data", mediaType: "image/png", data: inline }] },
+      }] },
+      { role: "user", content: [
+        { type: "text", text: "Attached media from tool result:" },
+        { type: "file", mediaType: "image/jpeg", data },
+        { type: "file", mediaType: "image/jpeg", data: new URL("file:///private/a.jpg") },
+      ] },
+      upload,
+    ], new Set(["one"]), new Map())
+    expect(updates).toEqual([upload])
+    expect(results.get("one")?.images).toEqual([
+      { type: "image", mimeType: "image/png", data: inline },
+      { type: "image", mimeType: "image/jpeg", data: "AQID" },
+    ])
+    expect(results.get("one")?.text).toEqual(["[Attachment image/jpeg]"])
   })
 
   test("bounds compactionPrompt under MAX_PROMPT_BYTES while pinning checkpoint summary and newest context", () => {
